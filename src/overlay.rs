@@ -1,0 +1,720 @@
+//! 悬浮麦克风标志（类似输入法自带的语音悬浮窗）+ 系统托盘。
+//!
+//! 纯 Win32：一个 `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE`
+//! 的像素级透明弹窗，`UpdateLayeredWindow` 提交 32bpp 预乘 BGRA 位图；图标、波形全部在
+//! 一块很小的内存画布上软件绘制，不引 GUI 框架、不抢焦点。
+//!
+//! 状态：Listening（蓝色，随麦克风电平跳动）/ Polishing（橙色，松手后校验/润色中）/
+//! Error（红色）。隐藏时不重绘（定时器会停掉），平时零 CPU。
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC,
+    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BI_RGB,
+    DIB_RGB_COLORS, HDC, HGDIOBJ, AC_SRC_ALPHA, AC_SRC_OVER,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
+    GetWindowThreadProcessId, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW,
+    CS_VREDRAW, GUITHREADINFO, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, MF_SEPARATOR, MF_STRING,
+    MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
+    TPM_RIGHTBUTTON, ULW_ALPHA, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+    WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, SPI_GETWORKAREA,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WNDPROC,
+};
+
+const WM_APP_SHOW: u32 = WM_APP + 1;
+const WM_APP_HIDE: u32 = WM_APP + 2;
+const WM_APP_QUIT: u32 = WM_APP + 3;
+const TRAY_MSG: u32 = WM_APP + 10;
+const TIMER_ANIM: usize = 1;
+const TRAY_ID: u32 = 1;
+
+const STATE_HIDDEN: u8 = 0;
+const STATE_LISTENING: u8 = 1;
+const STATE_POLISHING: u8 = 2;
+const STATE_ERROR: u8 = 3;
+
+/// 托盘菜单 / 界面通知给主协调线程的事件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiEvent {
+    Quit,
+    TogglePolish,
+    OpenLog,
+    OpenConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayState {
+    Listening,
+    Polishing,
+    Error,
+}
+
+impl OverlayState {
+    fn code(self) -> u8 {
+        match self {
+            OverlayState::Listening => STATE_LISTENING,
+            OverlayState::Polishing => STATE_POLISHING,
+            OverlayState::Error => STATE_ERROR,
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+struct Shared {
+    hwnd: AtomicIsize,
+    state: AtomicU8,
+    level_bits: AtomicU32,
+    anim_start_ms: AtomicU64,
+}
+
+static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
+static UI_TX: OnceLock<Mutex<mpsc::Sender<UiEvent>>> = OnceLock::new();
+
+struct RenderRes {
+    screen_dc: HDC,
+    mem_dc: HDC,
+    bits: *mut c_void,
+    w: i32,
+    h: i32,
+    scale: f32,
+    canvas: Mutex<Vec<[f32; 4]>>,
+}
+unsafe impl Send for RenderRes {}
+unsafe impl Sync for RenderRes {}
+static RENDER: OnceLock<RenderRes> = OnceLock::new();
+
+/// 主线程/工作线程持有的悬浮窗句柄（可以跨线程 clone）。
+#[derive(Clone)]
+pub struct Overlay {
+    shared: Arc<Shared>,
+}
+
+impl Overlay {
+    pub fn spawn() -> (Overlay, mpsc::Receiver<UiEvent>) {
+        let shared = Arc::new(Shared {
+            hwnd: AtomicIsize::new(0),
+            state: AtomicU8::new(STATE_HIDDEN),
+            level_bits: AtomicU32::new(0f32.to_bits()),
+            anim_start_ms: AtomicU64::new(0),
+        });
+        let _ = SHARED.set(Arc::clone(&shared));
+        let (tx, rx) = mpsc::channel::<UiEvent>();
+        let _ = UI_TX.set(Mutex::new(tx));
+        let (ready_tx, ready_rx) = mpsc::channel::<isize>();
+        let sh = Arc::clone(&shared);
+        let _ = std::thread::Builder::new()
+            .name("overlay".into())
+            .spawn(move || unsafe { overlay_thread(sh, ready_tx) });
+        let _ = ready_rx.recv_timeout(Duration::from_secs(5));
+        (Overlay { shared }, rx)
+    }
+
+    fn hwnd(&self) -> isize {
+        self.shared.hwnd.load(Ordering::Acquire)
+    }
+
+    fn post(&self, msg: u32) {
+        let h = self.hwnd();
+        if h != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(h as *mut c_void)),
+                    msg,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+
+    pub fn show(&self, state: OverlayState) {
+        self.shared.state.store(state.code(), Ordering::SeqCst);
+        self.shared.anim_start_ms.store(now_ms(), Ordering::SeqCst);
+        self.post(WM_APP_SHOW);
+    }
+
+    pub fn set_state(&self, state: OverlayState) {
+        let code = state.code();
+        if self.shared.state.load(Ordering::Relaxed) != code {
+            self.shared.state.store(code, Ordering::SeqCst);
+        }
+    }
+
+    pub fn set_level(&self, level: f32) {
+        self.shared
+            .level_bits
+            .store(level.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn hide(&self) {
+        self.shared.state.store(STATE_HIDDEN, Ordering::SeqCst);
+        self.post(WM_APP_HIDE);
+    }
+
+    pub fn shutdown(&self) {
+        self.post(WM_APP_QUIT);
+    }
+
+    pub fn raw_hwnd(&self) -> isize {
+        self.hwnd()
+    }
+}
+
+fn send_ui(ev: UiEvent) {
+    if let Some(tx) = UI_TX.get() {
+        if let Ok(g) = tx.lock() {
+            let _ = g.send(ev);
+        }
+    }
+}
+
+// ============================================================ 窗口线程
+unsafe fn overlay_thread(shared: Arc<Shared>, ready_tx: mpsc::Sender<isize>) {
+    let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let scale = (GetDpiForSystem() as f32 / 96.0).clamp(1.0, 3.0);
+    let w = (156.0 * scale).round() as i32;
+    let h = (52.0 * scale).round() as i32;
+
+    let hmodule = GetModuleHandleW(None).unwrap_or_default();
+    let hinst = HINSTANCE(hmodule.0);
+    let hcursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+    let hicon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(wndproc),
+        hInstance: hinst,
+        hIcon: hicon,
+        hCursor: hcursor,
+        lpszClassName: w!("VibeMoteOverlay"),
+        ..Default::default()
+    };
+    let atom = RegisterClassExW(&wc);
+    if atom == 0 {
+        eprintln!(
+            "[overlay] RegisterClassExW 失败：{:?}",
+            windows::Win32::Foundation::GetLastError()
+        );
+        let _ = ready_tx.send(0);
+        return;
+    }
+
+    let ex = WINDOW_EX_STYLE(
+        WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0 | WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0
+            | WS_EX_NOACTIVATE.0,
+    );
+    let hwnd = match CreateWindowExW(
+        ex,
+        w!("VibeMoteOverlay"),
+        w!("VibeMote"),
+        WS_POPUP,
+        0,
+        0,
+        w,
+        h,
+        None,
+        None,
+        Some(hinst),
+        None,
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("[overlay] CreateWindowExW 失败：{e}");
+            let _ = ready_tx.send(0);
+            return;
+        }
+    };
+    shared.hwnd.store(hwnd.0 as isize, Ordering::Release);
+
+    let screen_dc = GetDC(None);
+    let mem_dc = CreateCompatibleDC(Some(screen_dc));
+    let mut bmi: BITMAPINFO = std::mem::zeroed();
+    bmi.bmiHeader = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: w,
+        biHeight: -h,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        ..Default::default()
+    };
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    let hbitmap = match CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(None, screen_dc);
+            let _ = ready_tx.send(0);
+            return;
+        }
+    };
+    SelectObject(mem_dc, HGDIOBJ(hbitmap.0));
+
+    let _ = RENDER.set(RenderRes {
+        screen_dc,
+        mem_dc,
+        bits,
+        w,
+        h,
+        scale,
+        canvas: Mutex::new(vec![[0.0; 4]; (w * h) as usize]),
+    });
+
+    add_tray(hwnd, hicon);
+    let _ = SetWindowPos(
+        hwnd,
+        Some(HWND_TOPMOST),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+    );
+    let _ = ready_tx.send(hwnd.0 as isize);
+
+    let mut msg: MSG = std::mem::zeroed();
+    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    remove_tray(hwnd);
+    let _ = DeleteObject(HGDIOBJ(hbitmap.0));
+    let _ = DeleteDC(mem_dc);
+    ReleaseDC(None, screen_dc);
+}
+
+unsafe fn add_tray(hwnd: HWND, icon: windows::Win32::UI::WindowsAndMessaging::HICON) {
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_ID;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = TRAY_MSG;
+    nid.hIcon = icon;
+    let tip: Vec<u16> = "VibeMote · 豆包语音（右键菜单）"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let n = tip.len().min(nid.szTip.len());
+    nid.szTip[..n].copy_from_slice(&tip[..n]);
+    let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+}
+
+unsafe fn remove_tray(hwnd: HWND) {
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_ID;
+    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+}
+
+unsafe fn show_menu(hwnd: HWND) {
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+    let _ = AppendMenuW(menu, MF_STRING, 1, w!("切换二次纠错（润色）"));
+    let _ = AppendMenuW(menu, MF_STRING, 2, w!("打开运行日志"));
+    let _ = AppendMenuW(menu, MF_STRING, 3, w!("打开配置文件"));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR(std::ptr::null()));
+    let _ = AppendMenuW(menu, MF_STRING, 4, w!("退出 VibeMote"));
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
+    let _ = TrackPopupMenu(
+        menu,
+        TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+        pt.x,
+        pt.y,
+        Some(0),
+        hwnd,
+        None,
+    );
+    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+    let _ = DestroyMenu(menu);
+}
+
+unsafe extern "system" fn wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_APP_SHOW => {
+            let _ = SetTimer(Some(hwnd), TIMER_ANIM, 33, None);
+            if !IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            render_frame(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_HIDE => {
+            let _ = KillTimer(Some(hwnd), TIMER_ANIM);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_ANIM {
+                render_frame(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_APP_QUIT => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        TRAY_MSG => {
+            let ev = (lparam.0 & 0xFFFF) as u32;
+            if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
+                show_menu(hwnd);
+            } else if ev == WM_LBUTTONUP {
+                send_ui(UiEvent::OpenLog);
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xFFFF) as u32;
+            match id {
+                1 => send_ui(UiEvent::TogglePolish),
+                2 => send_ui(UiEvent::OpenLog),
+                3 => send_ui(UiEvent::OpenConfig),
+                4 => send_ui(UiEvent::Quit),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            remove_tray(hwnd);
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn overlay_pos(w: i32, h: i32, scale: f32) -> (i32, i32) {
+    let mut work = RECT::default();
+    let _ = SystemParametersInfoW(
+        SPI_GETWORKAREA,
+        0,
+        Some(&mut work as *mut RECT as *mut c_void),
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+    );
+    if work.right <= work.left {
+        work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+    }
+    let mut pos: Option<(i32, i32)> = None;
+    let fg = GetForegroundWindow();
+    if !fg.0.is_null() {
+        let tid = GetWindowThreadProcessId(fg, None);
+        let mut gti: GUITHREADINFO = std::mem::zeroed();
+        gti.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        if GetGUIThreadInfo(tid, &mut gti).is_ok() && !gti.hwndCaret.0.is_null() {
+            let rc = gti.rcCaret;
+            if rc.right > rc.left && rc.bottom > rc.top {
+                let mut pt = POINT {
+                    x: rc.left,
+                    y: rc.bottom,
+                };
+                if ClientToScreen(gti.hwndCaret, &mut pt).as_bool() {
+                    pos = Some((pt.x, pt.y + (10.0 * scale) as i32));
+                }
+            }
+        }
+    }
+    let (mut x, mut y) = pos.unwrap_or_else(|| {
+        let mut c = POINT::default();
+        let _ = GetCursorPos(&mut c);
+        (c.x + 16, c.y + 22)
+    });
+    let margin = 8;
+    let max_x = (work.right - w - margin).max(work.left + margin);
+    let max_y = (work.bottom - h - margin).max(work.top + margin);
+    x = x.clamp(work.left + margin, max_x);
+    y = y.clamp(work.top + margin, max_y);
+    (x, y)
+}
+
+unsafe fn render_frame(hwnd: HWND) {
+    let Some(res) = RENDER.get() else {
+        return;
+    };
+    let Some(shared) = SHARED.get() else {
+        return;
+    };
+    let state = shared.state.load(Ordering::Relaxed);
+    let level = f32::from_bits(shared.level_bits.load(Ordering::Relaxed));
+    let anim0 = shared.anim_start_ms.load(Ordering::Relaxed);
+    let elapsed = now_ms().saturating_sub(anim0) as f32;
+
+    let mut canvas = match res.canvas.lock() {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    draw_overlay(&mut canvas, res.w as usize, res.h as usize, res.scale, state, level, elapsed);
+
+    // 预乘 RGBA -> 预乘 BGRA (u32, little endian: B,G,R,A)
+    let ptr = res.bits as *mut u32;
+    for (i, p) in canvas.iter().enumerate() {
+        let a = (p[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        let r = (p[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        let g = (p[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        let b = (p[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        *ptr.add(i) = (a << 24) | (r << 16) | (g << 8) | b;
+    }
+    drop(canvas);
+
+    let (x, y) = overlay_pos(res.w, res.h, res.scale);
+    let pt_dst = POINT { x, y };
+    let size = SIZE {
+        cx: res.w,
+        cy: res.h,
+    };
+    let pt_src = POINT { x: 0, y: 0 };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    if let Err(e) = UpdateLayeredWindow(
+        hwnd,
+        Some(res.screen_dc),
+        Some(&pt_dst),
+        Some(&size),
+        Some(res.mem_dc),
+        Some(&pt_src),
+        COLORREF(0),
+        Some(&blend),
+        ULW_ALPHA,
+    ) {
+        eprintln!("[overlay] UpdateLayeredWindow 失败：{e}");
+    }
+}
+
+// ============================================================ 软件绘制（预乘 RGBA f32）
+fn blend_px(px: &mut [[f32; 4]], w: usize, h: usize, x: i32, y: i32, c: [f32; 4], cov: f32) {
+    if cov <= 0.0 || x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+        return;
+    }
+    let a = (c[3] * cov).clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return;
+    }
+    let idx = y as usize * w + x as usize;
+    let inv = 1.0 - a;
+    let d = &mut px[idx];
+    d[0] = c[0] * a + d[0] * inv;
+    d[1] = c[1] * a + d[1] * inv;
+    d[2] = c[2] * a + d[2] * inv;
+    d[3] = a + d[3] * inv;
+}
+
+fn fill_rounded_rect(
+    px: &mut [[f32; 4]],
+    w: usize,
+    h: usize,
+    x: f32,
+    y: f32,
+    rw: f32,
+    rh: f32,
+    radius: f32,
+    color: [f32; 4],
+) {
+    if rw <= 0.0 || rh <= 0.0 {
+        return;
+    }
+    let rad = radius.min(rw / 2.0).min(rh / 2.0).max(0.0);
+    let cx = x + rw / 2.0;
+    let cy = y + rh / 2.0;
+    let hx = rw / 2.0 - rad;
+    let hy = rh / 2.0 - rad;
+    let x0 = (x.floor() as i32 - 1).max(0);
+    let y0 = (y.floor() as i32 - 1).max(0);
+    let x1 = ((x + rw).ceil() as i32 + 1).min(w as i32 - 1);
+    let y1 = ((y + rh).ceil() as i32 + 1).min(h as i32 - 1);
+    for py in y0..=y1 {
+        let fy = py as f32 + 0.5 - cy;
+        let qy = fy.abs() - hy;
+        for pxx in x0..=x1 {
+            let fx = pxx as f32 + 0.5 - cx;
+            let qx = fx.abs() - hx;
+            let dx = qx.max(0.0);
+            let dy = qy.max(0.0);
+            let d = (dx * dx + dy * dy).sqrt() + qx.max(qy).min(0.0) - rad;
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                blend_px(px, w, h, pxx, py, color, cov);
+            }
+        }
+    }
+}
+
+/// 麦克风支架：下半圈圆弧（圆心 c，半径 radius，线宽 thickness）。
+fn fill_mic_arc(
+    px: &mut [[f32; 4]],
+    w: usize,
+    h: usize,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    thickness: f32,
+    color: [f32; 4],
+) {
+    let ext = radius + thickness / 2.0 + 1.5;
+    let x0 = ((cx - ext).floor() as i32).max(0);
+    let y0 = ((cy - ext).floor() as i32).max(0);
+    let x1 = ((cx + ext).ceil() as i32).min(w as i32 - 1);
+    let y1 = ((cy + ext).ceil() as i32).min(h as i32 - 1);
+    for py in y0..=y1 {
+        let dy = py as f32 + 0.5 - cy;
+        // 只画下方约 240° 的弧：顶部留开口给麦克风头
+        let gate = ((dy + radius * 0.30) / 1.6).clamp(0.0, 1.0);
+        if gate <= 0.0 {
+            continue;
+        }
+        for pxx in x0..=x1 {
+            let dx = pxx as f32 + 0.5 - cx;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let d = (dist - radius).abs() - thickness / 2.0;
+            let cov = (0.5 - d).clamp(0.0, 1.0) * gate;
+            if cov > 0.0 {
+                blend_px(px, w, h, pxx, py, color, cov);
+            }
+        }
+    }
+}
+
+fn draw_overlay(
+    px: &mut [[f32; 4]],
+    w: usize,
+    h: usize,
+    s: f32,
+    state: u8,
+    level: f32,
+    elapsed_ms: f32,
+) {
+    for p in px.iter_mut() {
+        *p = [0.0, 0.0, 0.0, 0.0];
+    }
+    let accent = match state {
+        STATE_POLISHING => [1.0, 0.68, 0.20],
+        STATE_ERROR => [0.94, 0.27, 0.27],
+        _ => [0.30, 0.56, 1.0],
+    };
+    let bg = [0.070, 0.078, 0.110];
+    let wf = w as f32;
+    let hf = h as f32;
+
+    // 胶囊：外圈强调色 1.5px 边 + 深色内底
+    let m = 2.0 * s;
+    let bw = wf - 2.0 * m;
+    let bh = hf - 2.0 * m;
+    fill_rounded_rect(
+        px,
+        w,
+        h,
+        m,
+        m,
+        bw,
+        bh,
+        bh / 2.0,
+        [accent[0], accent[1], accent[2], 0.88],
+    );
+    let b = 1.6 * s;
+    fill_rounded_rect(
+        px,
+        w,
+        h,
+        m + b,
+        m + b,
+        bw - 2.0 * b,
+        bh - 2.0 * b,
+        (bh - 2.0 * b) / 2.0,
+        [bg[0], bg[1], bg[2], 0.93],
+    );
+
+    // 麦克风图标
+    let cx = 30.0 * s;
+    let cy = hf / 2.0;
+    let white = [0.94, 0.96, 1.0, 0.97];
+    fill_rounded_rect(px, w, h, cx - 5.0 * s, cy - 16.0 * s, 10.0 * s, 19.0 * s, 5.0 * s, white);
+    fill_mic_arc(px, w, h, cx, cy - 4.0 * s, 9.2 * s, 2.0 * s, white);
+    fill_rounded_rect(px, w, h, cx - 1.1 * s, cy + 4.5 * s, 2.2 * s, 6.5 * s, 1.1 * s, white);
+    fill_rounded_rect(px, w, h, cx - 6.0 * s, cy + 10.0 * s, 12.0 * s, 2.1 * s, 1.05 * s, white);
+
+    // 右侧 5 根波形条（Listening 随麦克风电平跳动 / Polishing 呼吸 / Error 静默）
+    let t = elapsed_ms / 1000.0;
+    for i in 0..5 {
+        let fi = i as f32;
+        let hn = match state {
+            STATE_POLISHING => {
+                let phase = 0.5 + 0.5 * (t * 7.0 - fi * 0.85).sin();
+                0.22 + 0.58 * phase.powf(1.4)
+            }
+            STATE_ERROR => 0.16,
+            _ => {
+                let wob = 0.55 + 0.45 * (t * 8.0 + fi * 1.05).sin().abs();
+                let lv = (level * 1.9).clamp(0.0, 1.0);
+                0.08 + 0.92 * lv * wob
+            }
+        };
+        let bar_h = (6.0 + 28.0 * hn) * s;
+        let bar_w = 5.0 * s;
+        let bx = (56.0 + fi * 17.5) * s;
+        fill_rounded_rect(
+            px,
+            w,
+            h,
+            bx,
+            cy - bar_h / 2.0,
+            bar_w,
+            bar_h,
+            bar_w / 2.0,
+            [accent[0], accent[1], accent[2], 0.96],
+        );
+    }
+}
+
+// 让外部能读一个合理的默认 WNDPROC 类型引用（避免 unused import 警告）
+#[allow(dead_code)]
+fn _keep_type(_: Option<WNDPROC>) {}
