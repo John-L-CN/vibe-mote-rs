@@ -1,0 +1,6 @@
+/target/
+/config.json
+/doubao_creds.json
+/*.log
+/*.tmp
+/_*
