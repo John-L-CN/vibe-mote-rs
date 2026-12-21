@@ -714,6 +714,7 @@ impl DoubaoClient {
                 buf: Mutex::new(Vec::new()),
                 finished: AtomicBool::new(false),
                 cancelled: AtomicBool::new(false),
+                cancel_notify: tokio::sync::Notify::new(),
             }),
             client: Arc::clone(self),
             opts,
@@ -750,6 +751,8 @@ struct Shared {
     buf: Mutex<Vec<u8>>,
     finished: AtomicBool,
     cancelled: AtomicBool,
+    /// 取消时立即唤醒正在等网络回包的 ASR 线程（否则要等到 ws 超时）
+    cancel_notify: tokio::sync::Notify,
 }
 
 pub struct StreamSession {
@@ -791,6 +794,8 @@ impl StreamSession {
     pub fn cancel(&self) {
         self.shared.cancelled.store(true, Ordering::SeqCst);
         self.shared.finished.store(true, Ordering::SeqCst);
+        // notify_one 会留一个 permit：即使取消发生在等待之前，后面的 notified() 也会立即返回
+        self.shared.cancel_notify.notify_one();
     }
 
     fn run(self: Arc<Self>) {
@@ -904,6 +909,7 @@ impl StreamSession {
         wait_for(
             &mut ws,
             &mut st,
+            &self.shared,
             deadline,
             "TaskStarted",
             "任务启动",
@@ -939,6 +945,7 @@ impl StreamSession {
         wait_for(
             &mut ws,
             &mut st,
+            &self.shared,
             deadline,
             "SessionStarted",
             "会话启动",
@@ -970,6 +977,9 @@ impl StreamSession {
             }
             tokio::select! {
                 biased;
+                _ = self.shared.cancel_notify.notified() => {
+                    return Err(DErr::new("已取消", false));
+                }
                 _ = tick.tick() => {
                     loop {
                         let chunk = {
@@ -1048,15 +1058,29 @@ impl StreamSession {
                 .map_err(|e| DErr::new(format!("发送 FinishSession 失败：{e}"), true))?;
             let wait_deadline = Instant::now() + self.opts.timeout;
             while !st.finished && st.error.is_none() {
+                if self.shared.cancelled.load(Ordering::Relaxed) {
+                    return Err(DErr::new("已取消", false));
+                }
                 let now = Instant::now();
                 if now >= wait_deadline {
                     return Err(DErr::new("豆包语音识别超时（等待结果）", true));
                 }
-                match tokio::time::timeout(wait_deadline - now, ws.next()).await {
-                    Err(_) => return Err(DErr::new("豆包语音识别超时（等待结果）", true)),
-                    Ok(None) => return Err(DErr::new("豆包语音连接已关闭", true)),
-                    Ok(Some(Err(e))) => return Err(DErr::new(format!("豆包语音连接异常：{e}"), true)),
-                    Ok(Some(Ok(m))) => handle_ws_msg(m, &mut ws, &mut st, &self.on_partial).await?,
+                let deadline_sleep =
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(wait_deadline));
+                tokio::pin!(deadline_sleep);
+                tokio::select! {
+                    biased;
+                    _ = self.shared.cancel_notify.notified() => {
+                        return Err(DErr::new("已取消", false));
+                    }
+                    _ = &mut deadline_sleep => {
+                        return Err(DErr::new("豆包语音识别超时（等待结果）", true));
+                    }
+                    msg = ws.next() => match msg {
+                        None => return Err(DErr::new("豆包语音连接已关闭", true)),
+                        Some(Err(e)) => return Err(DErr::new(format!("豆包语音连接异常：{e}"), true)),
+                        Some(Ok(m)) => handle_ws_msg(m, &mut ws, &mut st, &self.on_partial).await?,
+                    }
                 }
             }
             if let Some(e) = st.error.take() {
@@ -1113,6 +1137,7 @@ async fn handle_ws_msg(
 async fn wait_for(
     ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
     st: &mut RecvState,
+    shared: &Shared,
     deadline: Instant,
     want: &str,
     step: &str,
@@ -1122,6 +1147,9 @@ async fn wait_for(
         if let Some(e) = st.error.take() {
             return Err(e);
         }
+        if shared.cancelled.load(Ordering::Relaxed) {
+            return Err(DErr::new("已取消", false));
+        }
         if st.finished {
             return Err(DErr::new(format!("豆包{step}失败：会话提前结束"), true));
         }
@@ -1129,15 +1157,26 @@ async fn wait_for(
         if now >= deadline {
             return Err(DErr::new(format!("豆包{step}超时"), true));
         }
-        match tokio::time::timeout(deadline - now, ws.next()).await {
-            Err(_) => return Err(DErr::new(format!("豆包{step}超时"), true)),
-            Ok(None) => {
+        let deadline_sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+        tokio::pin!(deadline_sleep);
+        let msg = tokio::select! {
+            biased;
+            _ = shared.cancel_notify.notified() => {
+                return Err(DErr::new("已取消", false));
+            }
+            _ = &mut deadline_sleep => {
+                return Err(DErr::new(format!("豆包{step}超时"), true));
+            }
+            msg = ws.next() => msg,
+        };
+        match msg {
+            None => {
                 return Err(DErr::new(format!("豆包{step}失败：连接已关闭"), true))
             }
-            Ok(Some(Err(e))) => {
+            Some(Err(e)) => {
                 return Err(DErr::new(format!("豆包{step}失败：{e}"), true))
             }
-            Ok(Some(Ok(m))) => {
+            Some(Ok(m)) => {
                 if let Message::Binary(b) = &m {
                     if let Ok(r) = decode_response(b) {
                         if r.message_type == want {

@@ -5,14 +5,16 @@
 //! 长按遥控器语音键：
 //!   遥控器麦克风 → ATVV/ADPCM → 16k PCM → 豆包 ASR WebSocket
 //!   → 中间结果实时打进当前输入框（最小 diff 替换）
-//!   → 屏幕出现输入法风格的悬浮麦克风标志（跟随光标 + 波形）
+//!   → 屏幕底部固定出现输入法风格的悬浮麦克风标志（随音量跳动的波形）
 //! 松开：
 //!   FinishSession → 最终识别文本 → 豆包「二次纠错 / 智能文字整理」→ 替换成最终版。
 //!
+//! 带本地网页控制台（127.0.0.1:8787，风格移植自原 Python 版控制台）。
 //! 常驻内存小、无 Python 运行时、无虚拟声卡依赖、无按键注入依赖。
 
 mod audio;
 mod config;
+mod console;
 mod doubao;
 mod input;
 mod logging;
@@ -28,9 +30,15 @@ use std::time::{Duration, Instant};
 
 use audio::AudioPipeline;
 use config::Config;
+use console::Console;
 use doubao::{DoubaoClient, StreamOptions, StreamResult, StreamSession};
 use input::StreamingTyper;
 use overlay::{Overlay, OverlayState, UiEvent};
+
+/// 最长单次聆听时长：超过后仍没收到遥控器的松开事件，就自动结束（兜底）
+const MAX_LISTEN: Duration = Duration::from_secs(120);
+/// 松手后等待最终识别/润色的最长时间：超过就取消并收起悬浮标志
+const MAX_POLISH: Duration = Duration::from_secs(25);
 
 enum AsrEvent {
     Partial {
@@ -66,7 +74,10 @@ fn main() {
             let organize = args.iter().any(|a| a == "--organize");
             cmd_transcribe(&wav, organize);
         }
-        _ => run_daemon(args.iter().any(|a| a == "--console")),
+        _ => {
+            let silent = args.iter().any(|a| a == "--silent");
+            run_daemon(silent);
+        }
     }
 }
 
@@ -141,7 +152,7 @@ fn demo_overlay(secs: u64) {
         }
         ov.set_level(((t * 6.0).sin().abs() * 0.85 + 0.15).min(1.0));
         while let Ok(ev) = rx.try_recv() {
-            if ev == UiEvent::Quit {
+            if matches!(ev, UiEvent::Quit) {
                 ov.shutdown();
                 return;
             }
@@ -212,13 +223,21 @@ fn finish_session(
     overlay: &Overlay,
 ) {
     *active = false;
-    if let Some(sess) = current {
-        if let Some(chunk) = pipeline.flush_partial() {
-            sess.feed(&chunk);
+    match current {
+        Some(sess) => {
+            if let Some(chunk) = pipeline.flush_partial() {
+                sess.feed(&chunk);
+            }
+            sess.finish();
+            if cfg.overlay {
+                overlay.set_state(OverlayState::Polishing);
+            }
         }
-        sess.finish();
-        if cfg.overlay {
-            overlay.set_state(OverlayState::Polishing);
+        None => {
+            // 没有会话也要把标志收掉，避免残留的胶囊永远挂在屏幕上
+            if cfg.overlay {
+                overlay.hide();
+            }
         }
     }
 }
@@ -229,21 +248,43 @@ fn handle_done(
     cfg: &Config,
     overlay: &Overlay,
     error_hide_at: &mut Option<Instant>,
+    console: Option<&Console>,
 ) {
-    if let Some(err) = result.error {
+    let StreamResult {
+        raw: _,
+        final_text,
+        error,
+        organize_error,
+        polished,
+    } = result;
+    if let Some(err) = error {
         logging::info(&format!("语音：识别失败 —— {err}"));
         if cfg.overlay {
             overlay.show(OverlayState::Error);
-            *error_hide_at = Some(Instant::now() + Duration::from_millis(1500));
+        }
+        *error_hide_at = Some(Instant::now() + Duration::from_millis(1500));
+        if let Some(c) = console {
+            c.update(|s| {
+                s.phase = "error".into();
+                s.partial.clear();
+                s.last_error = Some(err.clone());
+            });
         }
         return;
     }
-    if let Some(oe) = &result.organize_error {
+    if let Some(oe) = &organize_error {
         logging::info(&format!("语音：⚠ 二次纠错失败，沿用原始识别 —— {oe}"));
     }
-    let final_text = result.final_text.trim().to_string();
+    let final_text = final_text.trim().to_string();
     if final_text.is_empty() {
         logging::info("语音：没有识别到语音");
+        if let Some(c) = console {
+            c.update(|s| {
+                s.phase = "idle".into();
+                s.partial.clear();
+                s.last_error = Some("没有识别到语音".into());
+            });
+        }
     } else {
         if final_text != typer.typed() {
             let ok = typer.replace_all(&final_text);
@@ -251,10 +292,18 @@ fn handle_done(
                 logging::info("语音：⚠ 文本注入时 SendInput 未全部成功（目标窗口可能有输入限制）");
             }
         }
-        if result.polished {
+        if polished {
             logging::info(&format!("语音：最终（已二次纠错）→ {final_text}"));
         } else {
             logging::info(&format!("语音：最终 → {final_text}"));
+        }
+        if let Some(c) = console {
+            c.update(|s| {
+                s.phase = "idle".into();
+                s.partial.clear();
+                s.last_error = None;
+                s.last_text = final_text.clone();
+            });
         }
     }
     if cfg.overlay {
@@ -266,8 +315,15 @@ fn open_in_notepad(path: &std::path::Path) {
     let _ = Command::new("notepad.exe").arg(path).spawn();
 }
 
+fn open_browser(url: &str) {
+    let _ = Command::new("rundll32.exe")
+        .arg("url.dll,FileProtocolHandler")
+        .arg(url)
+        .spawn();
+}
+
 // ============================================================ 常驻主流程
-fn run_daemon(_console: bool) {
+fn run_daemon(silent: bool) {
     // 单实例：已经有 VibeMote 在跑就直接退出（否则两个进程会抢同一条 BLE 连接）
     if let Some(None) = acquire_single_instance() {
         println!("VibeMote 已在运行");
@@ -296,6 +352,20 @@ fn run_daemon(_console: bool) {
     ));
 
     let (overlay, ui_rx) = Overlay::spawn();
+    let ui_tx = match Overlay::ui_sender() {
+        Some(tx) => tx,
+        None => return,
+    };
+    let console = Console::start(&cfg, ui_tx);
+    if let Some(c) = &console {
+        logging::info(&format!(
+            "网页控制台已启动：{}（托盘右键「打开控制台」可再次打开）",
+            c.url()
+        ));
+        if !silent {
+            open_browser(&c.url());
+        }
+    }
 
     let client = Arc::new(DoubaoClient::new(config::creds_path()));
     {
@@ -326,10 +396,13 @@ fn run_daemon(_console: bool) {
     let mut connected = false;
     let mut last_remote_msg = String::new();
     let mut error_hide_at: Option<Instant> = None;
+    let mut listen_started_at: Option<Instant> = None;
+    let mut finish_started_at: Option<Instant> = None;
+    let mut remote_dead = false;
     let mut running = true;
 
     while running {
-        // ---- 托盘菜单 ----
+        // ---- 托盘菜单 / 网页控制台事件 ----
         while let Ok(ev) = ui_rx.try_recv() {
             match ev {
                 UiEvent::Quit => {
@@ -345,9 +418,78 @@ fn run_daemon(_console: bool) {
                         )),
                         Err(e) => logging::info(&format!("保存配置失败：{e}")),
                     }
+                    if let Some(c) = &console {
+                        c.update(|s| s.config.organize = cfg.organize);
+                    }
                 }
                 UiEvent::OpenLog => open_in_notepad(&logging::log_path()),
                 UiEvent::OpenConfig => open_in_notepad(&config::config_path()),
+                UiEvent::OpenConsole => {
+                    if let Some(c) = &console {
+                        open_browser(&c.url());
+                    }
+                }
+                UiEvent::CancelSession => {
+                    let had_session = active || current.is_some();
+                    active = false;
+                    if let Some(old) = current.take() {
+                        old.cancel();
+                    }
+                    current_gen = current_gen.wrapping_add(1);
+                    error_hide_at = None;
+                    listen_started_at = None;
+                    finish_started_at = None;
+                    if cfg.overlay {
+                        overlay.hide();
+                    }
+                    logging::info(if had_session {
+                        "语音：已强制结束当前聆听 / 润色"
+                    } else {
+                        "语音：当前没有进行中的会话"
+                    });
+                    if let Some(c) = &console {
+                        c.update(|s| {
+                            s.phase = "idle".into();
+                            s.partial.clear();
+                        });
+                    }
+                }
+                UiEvent::UpdateConfig(mut new_cfg) => {
+                    new_cfg.remote_addr = new_cfg.remote_addr.trim().to_string();
+                    if !new_cfg.remote_addr.is_empty()
+                        && remote::parse_addr(&new_cfg.remote_addr).is_none()
+                    {
+                        logging::info("配置更新被拒绝：遥控器蓝牙地址格式无效");
+                    } else {
+                        new_cfg.app_name = new_cfg.app_name.trim().to_string();
+                        if new_cfg.app_name.is_empty() {
+                            new_cfg.app_name = "com.android.chrome".into();
+                        }
+                        if !new_cfg.gain.is_finite() {
+                            new_cfg.gain = 4.0;
+                        }
+                        new_cfg.gain = new_cfg.gain.clamp(0.5, 12.0);
+                        let remote_changed = new_cfg.remote_addr != cfg.remote_addr;
+                        cfg = new_cfg;
+                        match cfg.save() {
+                            Ok(()) => logging::info(&format!(
+                                "配置已更新：流式上屏={} 二次纠错={} 悬浮标志={} 增益={:.1} AGC={}",
+                                cfg.streaming, cfg.organize, cfg.overlay, cfg.gain, cfg.agc
+                            )),
+                            Err(e) => logging::info(&format!("保存配置失败：{e}")),
+                        }
+                        pipeline.set_params(cfg.gain, cfg.agc);
+                        if !cfg.overlay {
+                            overlay.hide();
+                        }
+                        if remote_changed {
+                            logging::info("遥控器蓝牙地址已更改：重启 VibeMote 后生效");
+                        }
+                        if let Some(c) = &console {
+                            c.update(|s| s.config = cfg.clone());
+                        }
+                    }
+                }
             }
         }
         if !running {
@@ -357,9 +499,7 @@ fn run_daemon(_console: bool) {
         // ---- 识别事件 ----
         while let Ok(ev) = asr_rx.try_recv() {
             match ev {
-                AsrEvent::Partial {
-                    gen, text, ..
-                } => {
+                AsrEvent::Partial { gen, text, .. } => {
                     if gen != current_gen || text.is_empty() {
                         continue;
                     }
@@ -375,13 +515,75 @@ fn run_daemon(_console: bool) {
                             }
                         }
                     }
+                    if let Some(c) = &console {
+                        c.update(|s| {
+                            if s.phase == "listening" || s.phase == "polishing" {
+                                s.partial = text.clone();
+                            }
+                        });
+                    }
                 }
                 AsrEvent::Done { gen, result } => {
                     if gen != current_gen {
                         continue;
                     }
                     current = None;
-                    handle_done(result, &mut typer, &cfg, &overlay, &mut error_hide_at);
+                    active = false;
+                    listen_started_at = None;
+                    finish_started_at = None;
+                    handle_done(
+                        result,
+                        &mut typer,
+                        &cfg,
+                        &overlay,
+                        &mut error_hide_at,
+                        console.as_ref(),
+                    );
+                }
+            }
+        }
+
+        // ---- 看门狗 1：按住超过上限仍未收到松开事件 → 按松手处理，避免永远停在「聆听中」 ----
+        if active
+            && listen_started_at
+                .map(|t| t.elapsed() >= MAX_LISTEN)
+                .unwrap_or(false)
+        {
+            logging::info(&format!(
+                "语音：⏱ 聆听超过 {} 秒仍未收到松开事件 —— 自动结束",
+                MAX_LISTEN.as_secs()
+            ));
+            finish_session(&mut active, &mut pipeline, &current, &cfg, &overlay);
+            listen_started_at = None;
+            finish_started_at = Some(Instant::now());
+            if let Some(c) = &console {
+                c.update(|s| s.phase = "polishing".into());
+            }
+        }
+
+        // ---- 看门狗 2：松手后长时间等不到最终结果 → 取消会话并收起标志，避免永远停在「润色中」 ----
+        if !active && current.is_some() {
+            if let Some(t) = finish_started_at {
+                if t.elapsed() >= MAX_POLISH {
+                    logging::info(&format!(
+                        "语音：⏱ 等待最终结果超过 {} 秒 —— 取消并收起标志",
+                        MAX_POLISH.as_secs()
+                    ));
+                    if let Some(old) = current.take() {
+                        old.cancel();
+                    }
+                    current_gen = current_gen.wrapping_add(1);
+                    finish_started_at = None;
+                    if cfg.overlay {
+                        overlay.hide();
+                    }
+                    if let Some(c) = &console {
+                        c.update(|s| {
+                            s.phase = "idle".into();
+                            s.partial.clear();
+                            s.last_error = Some("等待最终结果超时（已自动结束）".into());
+                        });
+                    }
                 }
             }
         }
@@ -393,10 +595,21 @@ fn run_daemon(_console: bool) {
                     overlay.hide();
                 }
                 error_hide_at = None;
+                if let Some(c) = &console {
+                    c.update(|s| {
+                        if s.phase == "error" {
+                            s.phase = "idle".into();
+                        }
+                    });
+                }
             }
         }
 
         // ---- 遥控器 / 音频事件 ----
+        if remote_dead {
+            // 蓝牙线程已经退出（例如地址未设置/无效）：保持常驻与控制台可用，不要拖垮整个进程
+            std::thread::sleep(Duration::from_millis(15));
+        } else {
         match remote_rx.recv_timeout(Duration::from_millis(15)) {
             Ok(remote::RemoteEvent::Connected) => {
                 connected = true;
@@ -405,25 +618,52 @@ fn run_daemon(_console: bool) {
                 pre_roll.clear();
                 overlay.set_level(0.0);
                 logging::info("遥控器已连接：ATVV 语音服务就绪（按住语音键说话）");
+                if let Some(c) = &console {
+                    c.update(|s| {
+                        s.connected = true;
+                        s.remote_msg.clear();
+                    });
+                }
             }
             Ok(remote::RemoteEvent::Disconnected(msg)) => {
                 if connected || msg != last_remote_msg {
                     logging::info(&format!("遥控器未连接：{msg}"));
-                    last_remote_msg = msg;
+                    last_remote_msg = msg.clone();
                 }
                 connected = false;
+                if let Some(c) = &console {
+                    c.update(|s| {
+                        s.connected = false;
+                        s.remote_msg = msg.clone();
+                    });
+                }
                 if active {
                     logging::info("语音：连接断开 —— 结束本段并等待已收到的内容");
                     finish_session(&mut active, &mut pipeline, &current, &cfg, &overlay);
+                    listen_started_at = None;
+                    finish_started_at = Some(Instant::now());
+                    if let Some(c) = &console {
+                        c.update(|s| s.phase = "polishing".into());
+                    }
                 }
             }
             Ok(remote::RemoteEvent::Status(bytes)) => {
                 let code = bytes.first().copied().unwrap_or(0xff);
-                if code == 0x04 && !active {
-                    active = true;
-                    if let Some(old) = current.take() {
-                        old.cancel();
+                if code == 0x04 {
+                    // 新的一次按下。如果上一段还在聆听/润色：把旧的取消掉再重新开始
+                    // （遥控器松开事件丢失时，旧实现直接忽略这次按下 → 永远结束不了）
+                    if active || current.is_some() {
+                        logging::info(
+                            "语音：再次收到按下事件（上一段尚未结束）—— 取消旧会话并重新开始",
+                        );
+                        if let Some(old) = current.take() {
+                            old.cancel();
+                        }
                     }
+                    active = true;
+                    listen_started_at = Some(Instant::now());
+                    finish_started_at = None;
+                    error_hide_at = None;
                     current_gen = current_gen.wrapping_add(1);
                     let gen = current_gen;
                     typer = StreamingTyper::new();
@@ -438,11 +678,23 @@ fn run_daemon(_console: bool) {
                         overlay.set_level(pipeline.level());
                     }
                     logging::info("语音：▼ 开始（按住说话）");
+                    if let Some(c) = &console {
+                        c.update(|s| {
+                            s.phase = "listening".into();
+                            s.partial.clear();
+                            s.last_error = None;
+                        });
+                    }
                 } else if code == 0x00 && active {
                     logging::info("语音：▲ 松开（开始校验 / 二次纠错）");
                     finish_session(&mut active, &mut pipeline, &current, &cfg, &overlay);
-                } else if code == 0x0a || code == 0x0b {
-                    // 连接后遥控器回的 CAPS / 同步帧，正常，不记日志
+                    listen_started_at = None;
+                    finish_started_at = Some(Instant::now());
+                    if let Some(c) = &console {
+                        c.update(|s| s.phase = "polishing".into());
+                    }
+                } else if code == 0x08 || code == 0x0a || code == 0x0b {
+                    // 正常同步帧：按下后依次收到的 0x08 / CAPS(0x0a) / 0x0b，不记日志
                 } else if code != 0x00 && code != 0x04 {
                     logging::info(&format!("语音：未识别的状态帧 0x{code:02x}"));
                 }
@@ -467,7 +719,17 @@ fn run_daemon(_console: bool) {
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Disconnected) => {
+                remote_dead = true;
+                logging::info("遥控器线程已停止：请检查蓝牙地址；修改配置后重启 VibeMote");
+                if let Some(c) = &console {
+                    c.update(|s| {
+                        s.connected = false;
+                        s.remote_msg = "遥控器线程已停止".into();
+                    });
+                }
+            }
+        }
         }
     }
 

@@ -17,9 +17,9 @@ use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BI_RGB,
-    DIB_RGB_COLORS, HDC, HGDIOBJ, AC_SRC_ALPHA, AC_SRC_OVER,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
+    BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BI_RGB, DIB_RGB_COLORS, HDC, HGDIOBJ, AC_SRC_ALPHA,
+    AC_SRC_OVER,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -30,17 +30,15 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
-    GetWindowThreadProcessId, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW,
-    CS_VREDRAW, GUITHREADINFO, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, MF_SEPARATOR, MF_STRING,
+    DispatchMessageW, GetCursorPos, GetMessageW, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow,
+    CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, MF_SEPARATOR, MF_STRING,
     MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
     TPM_RIGHTBUTTON, ULW_ALPHA, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
     WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, SPI_GETWORKAREA,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WNDPROC,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WNDPROC,
 };
 
 const WM_APP_SHOW: u32 = WM_APP + 1;
@@ -55,13 +53,18 @@ const STATE_LISTENING: u8 = 1;
 const STATE_POLISHING: u8 = 2;
 const STATE_ERROR: u8 = 3;
 
-/// 托盘菜单 / 界面通知给主协调线程的事件。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 托盘菜单 / 网页控制台通知给主协调线程的事件。
+#[derive(Debug, Clone)]
 pub enum UiEvent {
     Quit,
     TogglePolish,
     OpenLog,
     OpenConfig,
+    OpenConsole,
+    /// 强制结束当前聆听 / 润色（托盘的「强制结束」与网页控制台按钮）
+    CancelSession,
+    /// 网页控制台提交的新配置；由主线程校验、应用并写回 config.json
+    UpdateConfig(crate::config::Config),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +188,11 @@ impl Overlay {
 
     pub fn raw_hwnd(&self) -> isize {
         self.hwnd()
+    }
+
+    /// 给网页控制台用的主线程事件发送端（Overlay::spawn 之后可用）。
+    pub fn ui_sender() -> Option<mpsc::Sender<UiEvent>> {
+        UI_TX.get().and_then(|m| m.lock().ok().map(|g| g.clone()))
     }
 }
 
@@ -342,11 +350,14 @@ unsafe fn show_menu(hwnd: HWND) {
     let Ok(menu) = CreatePopupMenu() else {
         return;
     };
-    let _ = AppendMenuW(menu, MF_STRING, 1, w!("切换二次纠错（润色）"));
-    let _ = AppendMenuW(menu, MF_STRING, 2, w!("打开运行日志"));
-    let _ = AppendMenuW(menu, MF_STRING, 3, w!("打开配置文件"));
+    let _ = AppendMenuW(menu, MF_STRING, 1, w!("打开控制台"));
+    let _ = AppendMenuW(menu, MF_STRING, 2, w!("强制结束当前语音"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR(std::ptr::null()));
-    let _ = AppendMenuW(menu, MF_STRING, 4, w!("退出 VibeMote"));
+    let _ = AppendMenuW(menu, MF_STRING, 3, w!("切换二次纠错（润色）"));
+    let _ = AppendMenuW(menu, MF_STRING, 4, w!("打开运行日志"));
+    let _ = AppendMenuW(menu, MF_STRING, 5, w!("打开配置文件"));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR(std::ptr::null()));
+    let _ = AppendMenuW(menu, MF_STRING, 6, w!("退出 VibeMote"));
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
     let _ = SetForegroundWindow(hwnd);
@@ -405,10 +416,12 @@ unsafe extern "system" fn wndproc(
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as u32;
             match id {
-                1 => send_ui(UiEvent::TogglePolish),
-                2 => send_ui(UiEvent::OpenLog),
-                3 => send_ui(UiEvent::OpenConfig),
-                4 => send_ui(UiEvent::Quit),
+                1 => send_ui(UiEvent::OpenConsole),
+                2 => send_ui(UiEvent::CancelSession),
+                3 => send_ui(UiEvent::TogglePolish),
+                4 => send_ui(UiEvent::OpenLog),
+                5 => send_ui(UiEvent::OpenConfig),
+                6 => send_ui(UiEvent::Quit),
                 _ => {}
             }
             LRESULT(0)
@@ -426,6 +439,7 @@ unsafe extern "system" fn wndproc(
     }
 }
 
+/// 悬浮胶囊固定在**主屏工作区底部居中**（任务栏上方），不再跟随光标或鼠标。
 unsafe fn overlay_pos(w: i32, h: i32, scale: f32) -> (i32, i32) {
     let mut work = RECT::default();
     let _ = SystemParametersInfoW(
@@ -434,7 +448,7 @@ unsafe fn overlay_pos(w: i32, h: i32, scale: f32) -> (i32, i32) {
         Some(&mut work as *mut RECT as *mut c_void),
         SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
     );
-    if work.right <= work.left {
+    if work.right <= work.left || work.bottom <= work.top {
         work = RECT {
             left: 0,
             top: 0,
@@ -442,35 +456,9 @@ unsafe fn overlay_pos(w: i32, h: i32, scale: f32) -> (i32, i32) {
             bottom: 1080,
         };
     }
-    let mut pos: Option<(i32, i32)> = None;
-    let fg = GetForegroundWindow();
-    if !fg.0.is_null() {
-        let tid = GetWindowThreadProcessId(fg, None);
-        let mut gti: GUITHREADINFO = std::mem::zeroed();
-        gti.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
-        if GetGUIThreadInfo(tid, &mut gti).is_ok() && !gti.hwndCaret.0.is_null() {
-            let rc = gti.rcCaret;
-            if rc.right > rc.left && rc.bottom > rc.top {
-                let mut pt = POINT {
-                    x: rc.left,
-                    y: rc.bottom,
-                };
-                if ClientToScreen(gti.hwndCaret, &mut pt).as_bool() {
-                    pos = Some((pt.x, pt.y + (10.0 * scale) as i32));
-                }
-            }
-        }
-    }
-    let (mut x, mut y) = pos.unwrap_or_else(|| {
-        let mut c = POINT::default();
-        let _ = GetCursorPos(&mut c);
-        (c.x + 16, c.y + 22)
-    });
-    let margin = 8;
-    let max_x = (work.right - w - margin).max(work.left + margin);
-    let max_y = (work.bottom - h - margin).max(work.top + margin);
-    x = x.clamp(work.left + margin, max_x);
-    y = y.clamp(work.top + margin, max_y);
+    let margin = (12.0 * scale) as i32;
+    let x = work.left + ((work.right - work.left - w) / 2).max(0);
+    let y = (work.bottom - h - margin).max(work.top + margin);
     (x, y)
 }
 
