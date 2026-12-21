@@ -39,6 +39,19 @@ use overlay::{Overlay, OverlayState, UiEvent};
 const MAX_LISTEN: Duration = Duration::from_secs(120);
 /// 松手后等待最终识别/润色的最长时间：超过就取消并收起悬浮标志
 const MAX_POLISH: Duration = Duration::from_secs(25);
+/// 松手后继续收尾部音频的宽限：状态帧可能比最后几帧音频更早到
+const RELEASE_TAIL_GRACE: Duration = Duration::from_millis(180);
+/// 按住期间超过这个时间没有收到任何音频帧：认为松开帧丢了，自动按松开收尾
+const NO_AUDIO_RELEASE: Duration = Duration::from_millis(3000);
+/// 排队等上一段收尾时最多缓存多少帧音频（20ms/帧，约 60 秒）
+const MAX_PENDING_AUDIO_CHUNKS: usize = 3000;
+
+/// 上一段还在收尾（识别/润色）时新按下的语音键：先把这段的音频缓存下来，
+/// 等上一段最终文字上屏后再开新会话，避免把上一段的尾巴直接取消掉。
+struct PendingPress {
+    audio: VecDeque<Vec<u8>>,
+    released: bool,
+}
 
 enum AsrEvent {
     Partial {
@@ -215,6 +228,21 @@ fn start_session(
     client.open_stream(stream_opts(cfg), Some(on_partial), on_done)
 }
 
+fn launch_session(
+    client: &Arc<DoubaoClient>,
+    cfg: &Config,
+    asr_tx: &mpsc::Sender<AsrEvent>,
+    gen: u64,
+    chunks: impl IntoIterator<Item = Vec<u8>>,
+) -> Arc<StreamSession> {
+    let sess = start_session(client, cfg, asr_tx, gen);
+    for c in chunks {
+        sess.feed(&c);
+    }
+    sess.start();
+    sess
+}
+
 fn finish_session(
     active: &mut bool,
     pipeline: &mut AudioPipeline,
@@ -277,7 +305,7 @@ fn handle_done(
     }
     let final_text = final_text.trim().to_string();
     if final_text.is_empty() {
-        logging::info("语音：没有识别到语音");
+        logging::info("语音：本段没有识别到语音（未输入文字）");
         if let Some(c) = console {
             c.update(|s| {
                 s.phase = "idle".into();
@@ -398,6 +426,9 @@ fn run_daemon(silent: bool) {
     let mut error_hide_at: Option<Instant> = None;
     let mut listen_started_at: Option<Instant> = None;
     let mut finish_started_at: Option<Instant> = None;
+    let mut release_at: Option<Instant> = None;
+    let mut last_audio_at: Option<Instant> = None;
+    let mut pending: Option<PendingPress> = None;
     let mut remote_dead = false;
     let mut running = true;
 
@@ -436,6 +467,9 @@ fn run_daemon(silent: bool) {
                         old.cancel();
                     }
                     current_gen = current_gen.wrapping_add(1);
+                    pending = None;
+                    release_at = None;
+                    last_audio_at = None;
                     error_hide_at = None;
                     listen_started_at = None;
                     finish_started_at = None;
@@ -527,8 +561,15 @@ fn run_daemon(silent: bool) {
                     if gen != current_gen {
                         continue;
                     }
+                    // 豆包服务端在一句话/一段静音结束时会自己结束会话。如果此时遥控器
+                    // 还按着（没收到 0x00）：有文字就把这段定稿并自动续接下一段；空白
+                    // 结果视作松开/没说话，直接收起悬浮标志，不再报红。
+                    let still_held = active && release_at.is_none();
+                    let had_text = result.error.is_none()
+                        && !result.final_text.trim().is_empty();
                     current = None;
                     active = false;
+                    release_at = None;
                     listen_started_at = None;
                     finish_started_at = None;
                     handle_done(
@@ -539,6 +580,30 @@ fn run_daemon(silent: bool) {
                         &mut error_hide_at,
                         console.as_ref(),
                     );
+                    if still_held && had_text {
+                        error_hide_at = None;
+                        current_gen = current_gen.wrapping_add(1);
+                        let new_gen = current_gen;
+                        typer = StreamingTyper::new();
+                        let chunks: Vec<Vec<u8>> = pre_roll.drain(..).collect();
+                        let sess = launch_session(&client, &cfg, &asr_tx, new_gen, chunks);
+                        current = Some(sess);
+                        active = true;
+                        listen_started_at = Some(Instant::now());
+                        last_audio_at = Some(Instant::now());
+                        if cfg.overlay {
+                            overlay.show(OverlayState::Listening);
+                            overlay.set_level(pipeline.level());
+                        }
+                        if let Some(c) = &console {
+                            c.update(|s| {
+                                s.phase = "listening".into();
+                                s.partial.clear();
+                                s.last_error = None;
+                            });
+                        }
+                        logging::info("语音：服务端已结束本段，仍按住语音键 —— 自动继续聆听");
+                    }
                 }
             }
         }
@@ -554,6 +619,7 @@ fn run_daemon(silent: bool) {
                 MAX_LISTEN.as_secs()
             ));
             finish_session(&mut active, &mut pipeline, &current, &cfg, &overlay);
+            release_at = None;
             listen_started_at = None;
             finish_started_at = Some(Instant::now());
             if let Some(c) = &console {
@@ -573,6 +639,7 @@ fn run_daemon(silent: bool) {
                         old.cancel();
                     }
                     current_gen = current_gen.wrapping_add(1);
+                    release_at = None;
                     finish_started_at = None;
                     if cfg.overlay {
                         overlay.hide();
@@ -584,6 +651,84 @@ fn run_daemon(silent: bool) {
                             s.last_error = Some("等待最终结果超时（已自动结束）".into());
                         });
                     }
+                }
+            }
+        }
+
+        // ---- 看门狗 3：按着但音频流停了（松开帧丢失/蓝牙流停了）→ 自动按松开收尾 ----
+        if active
+            && release_at.is_none()
+            && last_audio_at
+                .map(|t| t.elapsed() >= NO_AUDIO_RELEASE)
+                .unwrap_or(false)
+        {
+            logging::info(&format!(
+                "语音：超过 {} 秒没有收到音频帧 —— 视为已松开并结束本段",
+                NO_AUDIO_RELEASE.as_secs()
+            ));
+            release_at = Some(Instant::now());
+            if cfg.overlay {
+                overlay.set_state(OverlayState::Polishing);
+            }
+            if let Some(c) = &console {
+                c.update(|s| s.phase = "polishing".into());
+            }
+        }
+
+        // ---- 松手后的尾部音频宽限：多收 180ms 再 finish，避免最后几帧被切掉 ----
+        if active
+            && release_at
+                .map(|t| t.elapsed() >= RELEASE_TAIL_GRACE)
+                .unwrap_or(false)
+        {
+            finish_session(&mut active, &mut pipeline, &current, &cfg, &overlay);
+            release_at = None;
+            listen_started_at = None;
+            finish_started_at = Some(Instant::now());
+            if let Some(c) = &console {
+                c.update(|s| s.phase = "polishing".into());
+            }
+        }
+
+        // ---- 上一段已经收尾（或已超时取消）后，启动排队中的下一段 ----
+        if current.is_none() {
+            if let Some(p) = pending.take() {
+                error_hide_at = None;
+                release_at = None;
+                current_gen = current_gen.wrapping_add(1);
+                let gen = current_gen;
+                typer = StreamingTyper::new();
+                let sess = launch_session(&client, &cfg, &asr_tx, gen, p.audio);
+                current = Some(sess);
+                if p.released {
+                    active = true;
+                    finish_session(&mut active, &mut pipeline, &current, &cfg, &overlay);
+                    listen_started_at = None;
+                    finish_started_at = Some(Instant::now());
+                    if let Some(c) = &console {
+                        c.update(|s| {
+                            s.phase = "polishing".into();
+                            s.partial.clear();
+                        });
+                    }
+                    logging::info("语音：排队中的语音开始识别（已松开）");
+                } else {
+                    active = true;
+                    listen_started_at = Some(Instant::now());
+                    finish_started_at = None;
+                    last_audio_at = Some(Instant::now());
+                    if cfg.overlay {
+                        overlay.show(OverlayState::Listening);
+                        overlay.set_level(pipeline.level());
+                    }
+                    if let Some(c) = &console {
+                        c.update(|s| {
+                            s.phase = "listening".into();
+                            s.partial.clear();
+                            s.last_error = None;
+                        });
+                    }
+                    logging::info("语音：▼ 开始（排队后的新一段）");
                 }
             }
         }
@@ -640,6 +785,7 @@ fn run_daemon(silent: bool) {
                 if active {
                     logging::info("语音：连接断开 —— 结束本段并等待已收到的内容");
                     finish_session(&mut active, &mut pipeline, &current, &cfg, &overlay);
+                    release_at = None;
                     listen_started_at = None;
                     finish_started_at = Some(Instant::now());
                     if let Some(c) = &console {
@@ -650,48 +796,73 @@ fn run_daemon(silent: bool) {
             Ok(remote::RemoteEvent::Status(bytes)) => {
                 let code = bytes.first().copied().unwrap_or(0xff);
                 if code == 0x04 {
-                    // 新的一次按下。如果上一段还在聆听/润色：把旧的取消掉再重新开始
-                    // （遥控器松开事件丢失时，旧实现直接忽略这次按下 → 永远结束不了）
-                    if active || current.is_some() {
-                        logging::info(
-                            "语音：再次收到按下事件（上一段尚未结束）—— 取消旧会话并重新开始",
-                        );
-                        if let Some(old) = current.take() {
-                            old.cancel();
+                    if current.is_none() && pending.is_none() {
+                        // 空闲时的新一次按下：立刻开新会话
+                        error_hide_at = None;
+                        release_at = None;
+                        current_gen = current_gen.wrapping_add(1);
+                        let gen = current_gen;
+                        typer = StreamingTyper::new();
+                        let chunks: Vec<Vec<u8>> = pre_roll.drain(..).collect();
+                        let sess = launch_session(&client, &cfg, &asr_tx, gen, chunks);
+                        current = Some(sess);
+                        active = true;
+                        listen_started_at = Some(Instant::now());
+                        finish_started_at = None;
+                        last_audio_at = Some(Instant::now());
+                        if cfg.overlay {
+                            overlay.show(OverlayState::Listening);
+                            overlay.set_level(pipeline.level());
                         }
+                        logging::info("语音：▼ 开始（按住说话）");
+                        if let Some(c) = &console {
+                            c.update(|s| {
+                                s.phase = "listening".into();
+                                s.partial.clear();
+                                s.last_error = None;
+                            });
+                        }
+                    } else if let Some(p) = pending.as_mut() {
+                        // 排队中的这一下还按着（或重复按下）
+                        p.released = false;
+                    } else {
+                        // 上一段还在聆听/收尾时又按下了：不再取消上一段（那样会丢尾字和
+                        // “占用”报错），先把上一段收尾，再把新段音频排队缓存起来。
+                        if active {
+                            logging::info(
+                                "语音：再次收到按下事件（上一段尚未结束）—— 先收尾上一段，再排队新一段",
+                            );
+                            finish_session(&mut active, &mut pipeline, &current, &cfg, &overlay);
+                            release_at = None;
+                            listen_started_at = None;
+                            finish_started_at = Some(Instant::now());
+                            if let Some(c) = &console {
+                                c.update(|s| s.phase = "polishing".into());
+                            }
+                        }
+                        let mut audio = VecDeque::new();
+                        while let Some(ch) = pre_roll.pop_front() {
+                            audio.push_back(ch);
+                        }
+                        pending = Some(PendingPress { audio, released: false });
+                        logging::info("语音：新按下已排队，上一段收尾后立即开始");
                     }
-                    active = true;
-                    listen_started_at = Some(Instant::now());
-                    finish_started_at = None;
-                    error_hide_at = None;
-                    current_gen = current_gen.wrapping_add(1);
-                    let gen = current_gen;
-                    typer = StreamingTyper::new();
-                    let sess = start_session(&client, &cfg, &asr_tx, gen);
-                    for c in pre_roll.drain(..) {
-                        sess.feed(&c);
-                    }
-                    sess.start();
-                    current = Some(sess);
-                    if cfg.overlay {
-                        overlay.show(OverlayState::Listening);
-                        overlay.set_level(pipeline.level());
-                    }
-                    logging::info("语音：▼ 开始（按住说话）");
-                    if let Some(c) = &console {
-                        c.update(|s| {
-                            s.phase = "listening".into();
-                            s.partial.clear();
-                            s.last_error = None;
-                        });
-                    }
-                } else if code == 0x00 && active {
-                    logging::info("语音：▲ 松开（开始校验 / 二次纠错）");
-                    finish_session(&mut active, &mut pipeline, &current, &cfg, &overlay);
-                    listen_started_at = None;
-                    finish_started_at = Some(Instant::now());
-                    if let Some(c) = &console {
-                        c.update(|s| s.phase = "polishing".into());
+                } else if code == 0x00 {
+                    if active && release_at.is_none() {
+                        // 不立刻 finish：再收 180ms 尾巴音频，防止最后几帧被切掉
+                        logging::info("语音：▲ 松开（开始校验 / 二次纠错）");
+                        release_at = Some(Instant::now());
+                        if cfg.overlay {
+                            overlay.set_state(OverlayState::Polishing);
+                        }
+                        if let Some(c) = &console {
+                            c.update(|s| s.phase = "polishing".into());
+                        }
+                    } else if let Some(p) = pending.as_mut() {
+                        if !p.released {
+                            p.released = true;
+                            logging::info("语音：▲ 松开（本段已缓存，等上一段完成后一起识别）");
+                        }
                     }
                 } else if code == 0x08 || code == 0x0a || code == 0x0b {
                     // 正常同步帧：按下后依次收到的 0x08 / CAPS(0x0a) / 0x0b，不记日志
@@ -700,8 +871,9 @@ fn run_daemon(silent: bool) {
                 }
             }
             Ok(remote::RemoteEvent::Audio(bytes)) => {
+                last_audio_at = Some(Instant::now());
                 let chunks = pipeline.feed_adpcm(&bytes);
-                if cfg.overlay {
+                if cfg.overlay && (active || pending.is_some()) {
                     overlay.set_level(pipeline.level());
                 }
                 for chunk in chunks {
@@ -709,6 +881,11 @@ fn run_daemon(silent: bool) {
                         if let Some(sess) = &current {
                             sess.feed(&chunk);
                         }
+                    } else if let Some(p) = pending.as_mut() {
+                        while p.audio.len() >= MAX_PENDING_AUDIO_CHUNKS {
+                            p.audio.pop_front();
+                        }
+                        p.audio.push_back(chunk);
                     } else {
                         // 按下事件可能比第一帧音频晚到一点：留最近 160ms 音频做 pre-roll
                         while pre_roll.len() >= 8 {

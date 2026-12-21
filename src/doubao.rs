@@ -837,9 +837,8 @@ impl StreamSession {
             }
             Err(e) => error = Some(e.msg),
         }
-        if error.is_none() && raw.trim().is_empty() {
-            error = Some("没有识别到语音".to_string());
-        }
+        // 空白识别结果不算错误：当作“本段没说话/太短”，由 UI 直接收起悬浮标志，
+        // 不要闪红（之前的实现会把它包成错误 → 麦克风变红 1.5 秒）。
         if error.is_none() && self.opts.organize && !raw.trim().is_empty() {
             match self.client.organize(
                 &raw,
@@ -1089,9 +1088,6 @@ impl StreamSession {
         }
         let _ = ws.close(None).await;
         let text = st.text();
-        if text.is_empty() {
-            return Err(DErr::new("没有识别到语音", false));
-        }
         Ok(text)
     }
 }
