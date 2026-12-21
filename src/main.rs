@@ -17,6 +17,7 @@ mod config;
 mod console;
 mod doubao;
 mod input;
+mod keys;
 mod logging;
 mod overlay;
 mod remote;
@@ -435,6 +436,8 @@ fn run_daemon(silent: bool) {
 
     let (remote_tx, mut remote_rx) = mpsc::channel();
     let mut remote_handle = remote::spawn_remote(cfg.remote_addr.clone(), remote_tx);
+    let (keys_tx, keys_rx) = mpsc::channel::<keys::KeyEvent>();
+    let keys_handle = keys::spawn_keys(keys_tx);
     let (asr_tx, asr_rx) = mpsc::channel::<AsrEvent>();
 
     let mut pipeline = AudioPipeline::new(cfg.gain, cfg.agc);
@@ -567,6 +570,53 @@ fn run_daemon(silent: bool) {
         }
         if !running {
             break;
+        }
+
+        // ---- 遥控器普通按键事件（USBPcap 通道）----
+        while let Ok(kev) = keys_rx.try_recv() {
+            match kev {
+                keys::KeyEvent::Ready(info) => {
+                    logging::info(&format!("按键通道已就绪（USBPcap：{info}）"));
+                    if let Some(c) = &console {
+                        c.update(|s| {
+                            s.keys_ready = true;
+                            s.keys_msg = info.clone();
+                        });
+                    }
+                }
+                keys::KeyEvent::Unavailable(msg) => {
+                    logging::info(&format!("按键通道未就绪：{msg}"));
+                    if let Some(c) = &console {
+                        c.update(|s| {
+                            s.keys_ready = false;
+                            s.keys_msg = msg.clone();
+                        });
+                    }
+                }
+                keys::KeyEvent::Down(key_id) => {
+                    if let Some(c) = &console {
+                        c.update(|s| s.last_key = key_id.to_string());
+                    }
+                    if !cfg.keys_enabled {
+                        continue;
+                    }
+                    let spec = cfg
+                        .key_map
+                        .get(key_id)
+                        .map(|s| s.trim())
+                        .unwrap_or("");
+                    if spec.is_empty() {
+                        logging::info(&format!("按键：{key_id}（未映射）"));
+                    } else {
+                        let ok = keys::trigger_action(spec);
+                        logging::info(&format!(
+                            "按键：{key_id} → {spec}{}",
+                            if ok { "" } else { "（发送失败）" }
+                        ));
+                    }
+                }
+                keys::KeyEvent::Up(_key_id) => {}
+            }
         }
 
         // ---- 识别事件 ----
@@ -1005,6 +1055,7 @@ fn run_daemon(silent: bool) {
     if let Some(sess) = current.take() {
         sess.cancel();
     }
+    keys_handle.stop();
     remote_handle.stop();
     if cfg.overlay {
         overlay.hide();

@@ -3,8 +3,13 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
@@ -20,6 +25,12 @@ pub struct Config {
     pub agc: bool,
     /// 显示悬浮麦克风标志
     pub overlay: bool,
+    /// 通过 USBPcap 接管遥控器普通按键
+    #[serde(default = "default_true")]
+    pub keys_enabled: bool,
+    /// 按键 ID -> 快捷键动作（如 "CTRL+C" / "VOLUME_UP" / "SCROLL_DOWN" / ""）
+    #[serde(default = "crate::keys::default_key_map")]
+    pub key_map: BTreeMap<String, String>,
 }
 
 impl Default for Config {
@@ -34,6 +45,8 @@ impl Default for Config {
             gain: 4.0,
             agc: true,
             overlay: true,
+            keys_enabled: true,
+            key_map: crate::keys::default_key_map(),
         }
     }
 }
@@ -89,6 +102,14 @@ impl Config {
         cfg.space_newline = b("space_newline", cfg.space_newline);
         cfg.overlay = b("overlay", cfg.overlay);
         cfg.agc = b("agc", cfg.agc);
+        cfg.keys_enabled = b("keys_enabled", cfg.keys_enabled);
+        if let Some(km) = v.get("key_map").and_then(|x| x.as_object()) {
+            for (k, val) in km {
+                if let Some(s) = val.as_str() {
+                    cfg.key_map.insert(k.trim().to_string(), s.trim().to_string());
+                }
+            }
+        }
         if let Some(s) = v.get("app_name").and_then(|x| x.as_str()) {
             if !s.trim().is_empty() {
                 cfg.app_name = s.trim().to_string();
