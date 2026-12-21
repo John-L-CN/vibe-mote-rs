@@ -27,7 +27,7 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 use uuid::Uuid;
 
 /// 全局复用的异步运行时，避免每次按下语音键都重新创建 OS 线程与 Tokio Runtime。
-fn shared_runtime() -> &'static tokio::runtime::Runtime {
+pub(crate) fn shared_runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -721,6 +721,8 @@ pub struct DoubaoClient {
     creds_path: PathBuf,
     agent: ureq::Agent,
     creds: Mutex<Option<Creds>>,
+    /// 仅用于串行化网络注册/刷新，避免持 `creds` 锁做同步 HTTP 阻塞其他会话读缓存。
+    register_lock: Mutex<()>,
     pub timeout: Duration,
 }
 
@@ -730,13 +732,25 @@ impl DoubaoClient {
             creds_path,
             agent: make_agent(Duration::from_secs(15)),
             creds: Mutex::new(None),
+            register_lock: Mutex::new(()),
             timeout: Duration::from_secs(20),
         }
     }
 
     pub fn ensure_creds(&self, force: bool) -> Result<Creds, String> {
-        let mut guard = self.creds.lock().unwrap();
         if !force {
+            let mut guard = self.creds.lock().unwrap();
+            if let Some(c) = guard.as_ref() {
+                return Ok(c.clone());
+            }
+            if let Some(c) = load_creds(&self.creds_path) {
+                *guard = Some(c.clone());
+                return Ok(c);
+            }
+        }
+        let _reg = self.register_lock.lock().unwrap();
+        if !force {
+            let mut guard = self.creds.lock().unwrap();
             if let Some(c) = guard.as_ref() {
                 return Ok(c.clone());
             }
@@ -746,12 +760,13 @@ impl DoubaoClient {
             }
         }
         let c = register_and_fetch(&self.agent, &self.creds_path)?;
-        *guard = Some(c.clone());
+        *self.creds.lock().unwrap() = Some(c.clone());
         Ok(c)
     }
 
     /// 优先沿用已有 device_id 刷新 ASR token；仅当刷新失败或无 device_id 时才重新注册设备。
     pub fn refresh_token(&self) -> Result<Creds, String> {
+        let _reg = self.register_lock.lock().unwrap();
         let existing = {
             let guard = self.creds.lock().unwrap();
             guard.clone().or_else(|| load_creds(&self.creds_path))
@@ -762,13 +777,14 @@ impl DoubaoClient {
                     c.token = tok;
                     c.saved_at = now_ms() / 1000;
                     let _ = save_creds(&self.creds_path, &c);
-                    let mut guard = self.creds.lock().unwrap();
-                    *guard = Some(c.clone());
+                    *self.creds.lock().unwrap() = Some(c.clone());
                     return Ok(c);
                 }
             }
         }
-        self.ensure_creds(true)
+        let c = register_and_fetch(&self.agent, &self.creds_path)?;
+        *self.creds.lock().unwrap() = Some(c.clone());
+        Ok(c)
     }
 
     /// 二次纠错（智能文字整理）。失败返回 Err，由调用方沿用 ASR 原文。
@@ -939,18 +955,31 @@ impl StreamSession {
         let mut polished = false;
 
         let client_for_creds = Arc::clone(&self.client);
-        let mut creds = match tokio::task::spawn_blocking(move || client_for_creds.ensure_creds(false))
-            .await
-            .map_err(|e| format!("凭据任务异常：{e}"))
-            .and_then(|r| r)
-        {
-            Ok(c) => c,
-            Err(e) => {
+        let creds_handle =
+            tokio::task::spawn_blocking(move || client_for_creds.ensure_creds(false));
+        let mut creds = tokio::select! {
+            biased;
+            _ = self.shared.cancel_notify.notified() => {
                 (self.on_done)(StreamResult {
-                    error: Some(e),
+                    error: Some("已取消".into()),
                     ..Default::default()
                 });
                 return;
+            }
+            res = creds_handle => {
+                match res
+                    .map_err(|e| format!("凭据任务异常：{e}"))
+                    .and_then(|r| r)
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        (self.on_done)(StreamResult {
+                            error: Some(e),
+                            ..Default::default()
+                        });
+                        return;
+                    }
+                }
             }
         };
 
@@ -974,10 +1003,18 @@ impl StreamSession {
             }
             if e.auth_error || retries == 2 {
                 let c2 = Arc::clone(&self.client);
-                if let Ok(Ok(fresh)) =
-                    tokio::task::spawn_blocking(move || c2.refresh_token()).await
-                {
-                    creds = fresh;
+                let refresh_handle = tokio::task::spawn_blocking(move || c2.refresh_token());
+                tokio::select! {
+                    biased;
+                    _ = self.shared.cancel_notify.notified() => break,
+                    r = refresh_handle => {
+                        if let Ok(Ok(fresh)) = r {
+                            creds = fresh;
+                        }
+                    }
+                }
+                if self.shared.cancelled.load(Ordering::Relaxed) {
+                    break;
                 }
             }
             res = self.transcribe_async(&creds).await;
@@ -1001,25 +1038,32 @@ impl StreamSession {
             let space_cn_en_nb = self.opts.space_cn_en_nb;
             let space_newline = self.opts.space_newline;
             let did = creds.device_id.clone();
-            let org_res = tokio::task::spawn_blocking(move || {
+            let org_handle = tokio::task::spawn_blocking(move || {
                 c2.organize(&raw_clone, space_cn_en_nb, space_newline, Some(did.as_str()))
-            })
-            .await;
-            match org_res {
-                Ok(Ok(t)) if !t.trim().is_empty() => {
-                    if t != raw {
-                        polished = true;
+            });
+            tokio::select! {
+                biased;
+                _ = self.shared.cancel_notify.notified() => {
+                    error = Some("已取消".into());
+                }
+                org_res = org_handle => {
+                    match org_res {
+                        Ok(Ok(t)) if !t.trim().is_empty() => {
+                            if t != raw {
+                                polished = true;
+                            }
+                            final_text = t;
+                        }
+                        Ok(Ok(_)) => final_text = raw.clone(),
+                        Ok(Err(e)) => {
+                            organize_error = Some(e);
+                            final_text = raw.clone();
+                        }
+                        Err(e) => {
+                            organize_error = Some(format!("二次纠错任务异常：{e}"));
+                            final_text = raw.clone();
+                        }
                     }
-                    final_text = t;
-                }
-                Ok(Ok(_)) => final_text = raw.clone(),
-                Ok(Err(e)) => {
-                    organize_error = Some(e);
-                    final_text = raw.clone();
-                }
-                Err(e) => {
-                    organize_error = Some(format!("二次纠错任务异常：{e}"));
-                    final_text = raw.clone();
                 }
             }
         }
@@ -1226,21 +1270,84 @@ impl StreamSession {
             let mut sent_last = false;
             if !rem.is_empty() {
                 let chunks = (rem.len() + FRAME_BYTES - 1) / FRAME_BYTES;
-                for i in 0..chunks {
-                    let s = i * FRAME_BYTES;
-                    let e = (s + FRAME_BYTES).min(rem.len());
-                    let mut audio = vec![0u8; FRAME_BYTES];
-                    audio[..e - s].copy_from_slice(&rem[s..e]);
-                    let is_first = frames == 0;
-                    let is_last = i == chunks - 1 && (frames > 0 || chunks > 1);
-                    let state = if is_last {
-                        sent_last = true;
-                        FRAME_STATE_LAST
-                    } else if is_first {
-                        FRAME_STATE_FIRST
-                    } else {
-                        FRAME_STATE_MIDDLE
-                    };
+                let mut i = 0usize;
+                while i < chunks {
+                    if st.finished || st.error.is_some() {
+                        break;
+                    }
+                    if self.shared.cancelled.load(Ordering::Relaxed) {
+                        return Err(DErr::new("已取消", false));
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(DErr::new("豆包语音识别超时", true));
+                    }
+                    let mut batch_sent = 0u32;
+                    while i < chunks && batch_sent < 4 {
+                        let s = i * FRAME_BYTES;
+                        let e = (s + FRAME_BYTES).min(rem.len());
+                        let mut audio = vec![0u8; FRAME_BYTES];
+                        audio[..e - s].copy_from_slice(&rem[s..e]);
+                        let is_first = frames == 0;
+                        let is_last = i == chunks - 1 && (frames > 0 || chunks > 1);
+                        let state = if is_last {
+                            sent_last = true;
+                            FRAME_STATE_LAST
+                        } else if is_first {
+                            FRAME_STATE_FIRST
+                        } else {
+                            FRAME_STATE_MIDDLE
+                        };
+                        let payload = format!(
+                            r#"{{"extra":{{}},"timestamp_ms":{}}}"#,
+                            base_ts + frames as i64 * FRAME_MS
+                        );
+                        let msg = encode_request(
+                            token,
+                            "TaskRequest",
+                            Some(&payload),
+                            Some(&audio),
+                            &rid,
+                            Some(state),
+                        );
+                        ws.send(Message::Binary(msg.into()))
+                            .await
+                            .map_err(|e| DErr::new(format!("发送末段音频失败：{e}"), true))?;
+                        frames += 1;
+                        i += 1;
+                        batch_sent += 1;
+                    }
+                    if i < chunks {
+                        let deadline_sleep = tokio::time::sleep_until(
+                            tokio::time::Instant::from_std(deadline),
+                        );
+                        tokio::pin!(deadline_sleep);
+                        tokio::select! {
+                            biased;
+                            _ = self.shared.cancel_notify.notified() => {
+                                return Err(DErr::new("已取消", false));
+                            }
+                            _ = &mut deadline_sleep => {
+                                return Err(DErr::new("豆包语音识别超时", true));
+                            }
+                            msg = ws.next() => {
+                                match msg {
+                                    Some(Ok(m)) => {
+                                        handle_ws_msg(m, &mut ws, &mut st, &self.on_partial).await?
+                                    }
+                                    Some(Err(e)) => {
+                                        return Err(DErr::new(format!("豆包语音连接异常：{e}"), true))
+                                    }
+                                    None => return Err(DErr::new("豆包语音连接已关闭", true)),
+                                }
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(4)) => {}
+                        }
+                    }
+                }
+            }
+            if !st.finished && st.error.is_none() {
+                if frames > 0 && !sent_last {
+                    let audio = vec![0u8; FRAME_BYTES];
                     let payload = format!(
                         r#"{{"extra":{{}},"timestamp_ms":{}}}"#,
                         base_ts + frames as i64 * FRAME_MS
@@ -1251,36 +1358,17 @@ impl StreamSession {
                         Some(&payload),
                         Some(&audio),
                         &rid,
-                        Some(state),
+                        Some(FRAME_STATE_LAST),
                     );
                     ws.send(Message::Binary(msg.into()))
                         .await
-                        .map_err(|e| DErr::new(format!("发送末段音频失败：{e}"), true))?;
-                    frames += 1;
+                        .map_err(|e| DErr::new(format!("发送末帧失败：{e}"), true))?;
                 }
-            }
-            if frames > 0 && !sent_last {
-                let audio = vec![0u8; FRAME_BYTES];
-                let payload = format!(
-                    r#"{{"extra":{{}},"timestamp_ms":{}}}"#,
-                    base_ts + frames as i64 * FRAME_MS
-                );
-                let msg = encode_request(
-                    token,
-                    "TaskRequest",
-                    Some(&payload),
-                    Some(&audio),
-                    &rid,
-                    Some(FRAME_STATE_LAST),
-                );
-                ws.send(Message::Binary(msg.into()))
+                let finish = encode_request(token, "FinishSession", None, None, &rid, None);
+                ws.send(Message::Binary(finish.into()))
                     .await
-                    .map_err(|e| DErr::new(format!("发送末帧失败：{e}"), true))?;
+                    .map_err(|e| DErr::new(format!("发送 FinishSession 失败：{e}"), true))?;
             }
-            let finish = encode_request(token, "FinishSession", None, None, &rid, None);
-            ws.send(Message::Binary(finish.into()))
-                .await
-                .map_err(|e| DErr::new(format!("发送 FinishSession 失败：{e}"), true))?;
             let wait_deadline = Instant::now() + self.opts.timeout.min(Duration::from_secs(20));
             while !st.finished && st.error.is_none() {
                 if self.shared.cancelled.load(Ordering::Relaxed) {

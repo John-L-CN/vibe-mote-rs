@@ -7,5 +7,7 @@
   "app_name": "com.android.chrome",
   "gain": 4.0,
   "agc": true,
-  "overlay": true
+  "overlay": true,
+  "keys_enabled": true,
+  "att_hid_handle": "0x0029"
 }

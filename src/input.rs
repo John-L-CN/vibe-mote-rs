@@ -7,6 +7,8 @@
 //! 说明：Backspace 次数按 grapheme cluster 计（浏览器 / Electron 输入框的删除语义），
 //! 对中文、英文和常见符号都与输入法自带行为一致。
 
+use std::sync::{mpsc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use unicode_segmentation::UnicodeSegmentation;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -95,20 +97,15 @@ pub fn backspace(n: usize) -> bool {
 }
 
 /// 计算把 prev 改成 next 需要的最少操作：(Backspace 次数, 要补打的文本)。
-/// 按 Unicode 标量值找公共前缀；删除数按 grapheme cluster 计。
+/// 按 grapheme cluster 找公共前缀并计算删除数，避免切在多码点 Emoji 或组合字符中间。
 pub fn compute_diff(prev: &str, next: &str) -> (usize, String) {
     let mut common = 0usize;
-    for (a, b) in prev.chars().zip(next.chars()) {
+    for (a, b) in prev.graphemes(true).zip(next.graphemes(true)) {
         if a != b {
             break;
         }
-        common += a.len_utf8();
+        common += a.len();
     }
-    let common = if prev.is_char_boundary(common) && next.is_char_boundary(common) {
-        common
-    } else {
-        0
-    };
     let del_part = &prev[common..];
     let ins_part = &next[common..];
     let del = del_part.graphemes(true).count();
@@ -126,13 +123,18 @@ pub struct StreamingTyper {
 
 impl StreamingTyper {
     pub fn new() -> Self {
+        Self::new_with_hwnd(foreground_hwnd())
+    }
+
+    pub fn new_with_hwnd(target_hwnd: Option<isize>) -> Self {
         Self {
             typed: String::new(),
-            target_hwnd: foreground_hwnd(),
+            target_hwnd,
             focus_lost: false,
         }
     }
 
+    #[allow(dead_code)]
     pub fn typed(&self) -> &str {
         &self.typed
     }
@@ -181,6 +183,194 @@ impl StreamingTyper {
     }
 }
 
+enum TyperCmd {
+    Reset {
+        gen: u64,
+        target_hwnd: Option<isize>,
+    },
+    Partial {
+        gen: u64,
+        text: String,
+    },
+    Finalize {
+        gen: u64,
+        text: String,
+    },
+    Clear {
+        gen: u64,
+    },
+    TypeText {
+        text: String,
+    },
+    Stop,
+}
+
+/// 独立串行打字后台线程：避免长句 `SendInput` + sleep 阻塞主事件循环。
+pub struct TyperWorker {
+    tx: mpsc::Sender<TyperCmd>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl TyperWorker {
+    pub fn spawn<F>(on_log: F) -> Self
+    where
+        F: Fn(String) + Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel::<TyperCmd>();
+        let handle = thread::Builder::new()
+            .name("typer-worker".into())
+            .spawn(move || {
+                let mut cur_gen = 0u64;
+                let mut typer = StreamingTyper::new_with_hwnd(None);
+                let mut focus_warned = false;
+                let mut pending: Option<TyperCmd> = None;
+
+                loop {
+                    let cmd = match pending.take() {
+                        Some(c) => c,
+                        None => match rx.recv() {
+                            Ok(c) => c,
+                            Err(_) => break,
+                        },
+                    };
+                    match cmd {
+                        TyperCmd::Stop => break,
+                        TyperCmd::Reset { gen, target_hwnd } => {
+                            cur_gen = gen;
+                            typer = StreamingTyper::new_with_hwnd(target_hwnd);
+                            focus_warned = false;
+                        }
+                        TyperCmd::Partial { gen, mut text } => {
+                            if gen != cur_gen {
+                                continue;
+                            }
+                            let mut superseded = false;
+                            while let Ok(next_cmd) = rx.try_recv() {
+                                match next_cmd {
+                                    TyperCmd::Partial {
+                                        gen: g2,
+                                        text: t2,
+                                    } if g2 == gen => {
+                                        text = t2;
+                                    }
+                                    TyperCmd::Finalize { gen: g2, .. }
+                                    | TyperCmd::Clear { gen: g2 }
+                                        if g2 == gen =>
+                                    {
+                                        pending = Some(next_cmd);
+                                        superseded = true;
+                                        break;
+                                    }
+                                    TyperCmd::Reset { .. } | TyperCmd::Stop => {
+                                        pending = Some(next_cmd);
+                                        superseded = true;
+                                        break;
+                                    }
+                                    other => {
+                                        pending = Some(other);
+                                        break;
+                                    }
+                                }
+                            }
+                            if superseded {
+                                continue;
+                            }
+                            if !typer.replace_all(&text) {
+                                if typer.focus_lost() {
+                                    if !focus_warned {
+                                        focus_warned = true;
+                                        on_log(
+                                            "焦点已切离原输入框，已停止修改避免误删".into(),
+                                        );
+                                    }
+                                } else {
+                                    on_log(
+                                        "SendInput 未全部成功（目标窗口可能是管理员权限）".into(),
+                                    );
+                                }
+                            }
+                        }
+                        TyperCmd::Finalize { gen, text } => {
+                            if gen != cur_gen {
+                                continue;
+                            }
+                            if !typer.replace_all(&text) {
+                                if typer.focus_lost() {
+                                    if !focus_warned {
+                                        focus_warned = true;
+                                        on_log(
+                                            "焦点已切离原输入框，已停止修改避免误删".into(),
+                                        );
+                                    }
+                                } else {
+                                    on_log(
+                                        "SendInput 未全部成功（目标窗口可能是管理员权限）".into(),
+                                    );
+                                }
+                            }
+                        }
+                        TyperCmd::Clear { gen } => {
+                            if gen != cur_gen {
+                                continue;
+                            }
+                            if !typer.is_empty() && !typer.clear() && typer.focus_lost() && !focus_warned {
+                                focus_warned = true;
+                                on_log("焦点已切离原输入框，已停止清理避免误删".into());
+                            }
+                        }
+                        TyperCmd::TypeText { text } => {
+                            if !type_text(&text) {
+                                on_log("快捷文本 SendInput 未全部成功（目标窗口可能是管理员权限）".into());
+                            }
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self {
+            tx,
+            handle: Mutex::new(handle),
+        }
+    }
+
+    /// 开启新语音段：在调用当下立刻捕获前景窗口句柄，避免异步延迟导致焦点错位。
+    pub fn reset(&self, gen: u64) {
+        let target_hwnd = foreground_hwnd();
+        let _ = self.tx.send(TyperCmd::Reset { gen, target_hwnd });
+    }
+
+    pub fn partial(&self, gen: u64, text: String) {
+        let _ = self.tx.send(TyperCmd::Partial { gen, text });
+    }
+
+    pub fn finalize(&self, gen: u64, text: String) {
+        let _ = self.tx.send(TyperCmd::Finalize { gen, text });
+    }
+
+    pub fn clear(&self, gen: u64) {
+        let _ = self.tx.send(TyperCmd::Clear { gen });
+    }
+
+    pub fn type_text_async(&self, text: String) {
+        let _ = self.tx.send(TyperCmd::TypeText { text });
+    }
+
+    pub fn stop(&self) {
+        let _ = self.tx.send(TyperCmd::Stop);
+        if let Ok(mut g) = self.handle.lock() {
+            if let Some(h) = g.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+impl Drop for TyperWorker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,5 +387,24 @@ mod tests {
         assert_eq!(compute_diff("今天天汽", "今天天气"), (1, "气".to_string()));
         assert_eq!(compute_diff("牙牙宝贝", "雅雅宝贝"), (4, "雅雅宝贝".to_string()));
         assert_eq!(compute_diff("abc", "ab"), (1, String::new()));
+    }
+
+    #[test]
+    fn diff_aligns_on_grapheme_clusters() {
+        // 多码点肤色 Emoji：共用基字符 👍，但必须按整个字素替换，不能切在中间
+        assert_eq!(
+            compute_diff("a👍🏽", "a👍🏻"),
+            (1, "👍🏻".to_string())
+        );
+        // 组合变音符号：e + combining acute vs e + combining circumflex
+        assert_eq!(
+            compute_diff("e\u{0301}x", "e\u{0302}x"),
+            (2, "e\u{0302}x".to_string())
+        );
+        // 相同字素前缀保留
+        assert_eq!(
+            compute_diff("👨‍👩‍👧‍👦好", "👨‍👩‍👧‍👦棒"),
+            (1, "棒".to_string())
+        );
     }
 }

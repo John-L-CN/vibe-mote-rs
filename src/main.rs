@@ -33,8 +33,8 @@ use audio::AudioPipeline;
 use config::Config;
 use console::Console;
 use doubao::{DoubaoClient, StreamOptions, StreamResult, StreamSession};
-use input::StreamingTyper;
-use overlay::{Overlay, OverlayState, UiEvent};
+use input::{StreamingTyper, TyperWorker};
+use overlay::{Overlay, OverlayState, TrayStatus, UiEvent};
 
 /// 最长单次聆听时长：超过后仍没收到遥控器的松开事件，就自动结束（兜底）
 const MAX_LISTEN: Duration = Duration::from_secs(120);
@@ -50,12 +50,16 @@ const MAX_PENDING_AUDIO_CHUNKS: usize = 3000;
 const MAX_EMPTY_RESTARTS: u32 = 6;
 /// 松开宽限期内忽略极短时间内的回弹 0x04 抖动
 const PRESS_BOUNCE_GUARD: Duration = Duration::from_millis(80);
+/// 普通按键禁用时的控制台状态提示
+const KEYS_DISABLED_MSG: &str = "普通按键已禁用（可在按键页开启）";
 
 /// 上一段还在收尾（识别/润色）时新按下的语音键：先把这段的音频缓存下来，
 /// 等上一段最终文字上屏后再开新会话，避免把上一段的尾巴直接取消掉。
 struct PendingPress {
     audio: VecDeque<Vec<u8>>,
     released: bool,
+    release_at: Option<Instant>,
+    flushed: bool,
 }
 
 enum AsrEvent {
@@ -69,6 +73,14 @@ enum AsrEvent {
         gen: u64,
         result: StreamResult,
     },
+}
+
+enum AppEvent {
+    Ui(UiEvent),
+    Remote(remote::RemoteEvent),
+    Key(keys::KeyEvent),
+    Asr(AsrEvent),
+    TyperLog(String),
 }
 
 fn main() {
@@ -215,20 +227,20 @@ fn stream_opts(cfg: &Config) -> StreamOptions {
 fn start_session(
     client: &Arc<DoubaoClient>,
     cfg: &Config,
-    asr_tx: &mpsc::Sender<AsrEvent>,
+    app_tx: &mpsc::Sender<AppEvent>,
     gen: u64,
 ) -> Arc<StreamSession> {
-    let txp = asr_tx.clone();
+    let txp = app_tx.clone();
     let on_partial: doubao::PartialFn = Arc::new(move |text: &str, is_final: bool| {
-        let _ = txp.send(AsrEvent::Partial {
+        let _ = txp.send(AppEvent::Asr(AsrEvent::Partial {
             gen,
             text: text.to_string(),
             is_final,
-        });
+        }));
     });
-    let txd = asr_tx.clone();
+    let txd = app_tx.clone();
     let on_done: doubao::DoneFn = Arc::new(move |result: StreamResult| {
-        let _ = txd.send(AsrEvent::Done { gen, result });
+        let _ = txd.send(AppEvent::Asr(AsrEvent::Done { gen, result }));
     });
     client.open_stream(stream_opts(cfg), Some(on_partial), on_done)
 }
@@ -236,11 +248,11 @@ fn start_session(
 fn launch_session(
     client: &Arc<DoubaoClient>,
     cfg: &Config,
-    asr_tx: &mpsc::Sender<AsrEvent>,
+    app_tx: &mpsc::Sender<AppEvent>,
     gen: u64,
     chunks: impl IntoIterator<Item = Vec<u8>>,
 ) -> Arc<StreamSession> {
-    let sess = start_session(client, cfg, asr_tx, gen);
+    let sess = start_session(client, cfg, app_tx, gen);
     for c in chunks {
         sess.feed(&c);
     }
@@ -283,9 +295,26 @@ fn finish_session(
     }
 }
 
+fn flush_pending_tail(p: &mut PendingPress, pipeline: &mut AudioPipeline) {
+    if p.flushed {
+        return;
+    }
+    if let Some(chunk) = pipeline.flush_partial() {
+        while p.audio.len() >= MAX_PENDING_AUDIO_CHUNKS {
+            p.audio.pop_front();
+        }
+        p.audio.push_back(chunk);
+    }
+    pipeline.reset();
+    p.flushed = true;
+    p.released = true;
+    p.release_at = None;
+}
+
 fn handle_done(
+    gen: u64,
     result: StreamResult,
-    typer: &mut StreamingTyper,
+    typer: &TyperWorker,
     cfg: &Config,
     overlay: &Overlay,
     error_hide_at: &mut Option<Instant>,
@@ -300,14 +329,7 @@ fn handle_done(
     } = result;
     if let Some(err) = error {
         logging::info(&format!("语音：识别失败 —— {err}"));
-        if !typer.is_empty() {
-            let cleared = typer.clear();
-            if typer.focus_lost() {
-                logging::info("语音：⚠ 检测到焦点已切换窗口，未清理残留中间文字以防误删");
-            } else if cleared {
-                logging::info("语音：已清理失败会话残留的中间文字");
-            }
-        }
+        typer.clear(gen);
         if cfg.overlay {
             overlay.show(OverlayState::Error);
         }
@@ -335,14 +357,7 @@ fn handle_done(
             });
         }
     } else {
-        if final_text != typer.typed() {
-            let ok = typer.replace_all(&final_text);
-            if typer.focus_lost() {
-                logging::info("语音：⚠ 检测到焦点已切换窗口，已跳过退格替换以防误删");
-            } else if !ok {
-                logging::info("语音：⚠ 文本注入时 SendInput 未全部成功（目标窗口可能有输入限制）");
-            }
-        }
+        typer.finalize(gen, final_text.clone());
         if polished {
             logging::info(&format!("语音：最终（已二次纠错）→ {final_text}"));
         } else {
@@ -360,6 +375,34 @@ fn handle_done(
     if cfg.overlay {
         overlay.hide();
     }
+}
+
+fn sync_tray_status(
+    overlay: &Overlay,
+    connected: bool,
+    active: bool,
+    has_current: bool,
+    has_error: bool,
+) {
+    let status = if has_error {
+        TrayStatus::Error
+    } else if active {
+        TrayStatus::Listening
+    } else if has_current {
+        TrayStatus::Polishing
+    } else if connected {
+        TrayStatus::Ready
+    } else {
+        TrayStatus::Disconnected
+    };
+    overlay.set_tray_status(status);
+}
+
+fn min_deadline(cur: Option<Instant>, cand: Instant) -> Option<Instant> {
+    Some(match cur {
+        Some(t) if t <= cand => t,
+        _ => cand,
+    })
 }
 
 fn open_in_notepad(path: &std::path::Path) {
@@ -389,7 +432,7 @@ fn run_daemon(silent: bool) {
 
     let mut cfg = Config::load();
     logging::info(&format!(
-        "配置：地址={} 流式上屏={} 二次纠错={} 悬浮标志={} 增益={:.1} AGC={}",
+        "配置：地址={} 流式上屏={} 二次纠错={} 悬浮标志={} 增益={:.1} AGC={} 按键={} ATT=0x{:04X}",
         if cfg.remote_addr.is_empty() {
             "（未设置）"
         } else {
@@ -399,15 +442,23 @@ fn run_daemon(silent: bool) {
         cfg.organize,
         cfg.overlay,
         cfg.gain,
-        cfg.agc
+        cfg.agc,
+        cfg.keys_enabled,
+        cfg.att_hid_handle
     ));
 
-    let (overlay, ui_rx) = Overlay::spawn();
-    let ui_tx = match Overlay::ui_sender() {
-        Some(tx) => tx,
+    let (app_tx, app_rx) = mpsc::channel::<AppEvent>();
+    let overlay = {
+        let tx = app_tx.clone();
+        Overlay::spawn_with(move |ev| {
+            let _ = tx.send(AppEvent::Ui(ev));
+        })
+    };
+    let ui_emitter = match Overlay::ui_emitter() {
+        Some(e) => e,
         None => return,
     };
-    let console = Console::start(&cfg, ui_tx);
+    let console = Console::start(&cfg, ui_emitter);
     if let Some(c) = &console {
         logging::info(&format!(
             "网页控制台已启动：{}（托盘右键「打开控制台」可再次打开）",
@@ -434,15 +485,38 @@ fn run_daemon(silent: bool) {
             });
     }
 
-    let (remote_tx, mut remote_rx) = mpsc::channel();
-    let mut remote_handle = remote::spawn_remote(cfg.remote_addr.clone(), remote_tx);
-    let (keys_tx, keys_rx) = mpsc::channel::<keys::KeyEvent>();
-    let keys_handle = keys::spawn_keys(keys_tx);
-    let (asr_tx, asr_rx) = mpsc::channel::<AsrEvent>();
+    let typer_worker = {
+        let tx = app_tx.clone();
+        TyperWorker::spawn(move |msg| {
+            let _ = tx.send(AppEvent::TyperLog(msg));
+        })
+    };
+
+    let mut remote_handle = {
+        let tx = app_tx.clone();
+        remote::spawn_remote(cfg.remote_addr.clone(), move |ev| {
+            let _ = tx.send(AppEvent::Remote(ev));
+        })
+    };
+
+    let mut keys_handle: Option<Arc<keys::KeysHandle>> = if cfg.keys_enabled {
+        let tx = app_tx.clone();
+        Some(keys::spawn_keys(cfg.att_hid_handle, move |ev| {
+            let _ = tx.send(AppEvent::Key(ev));
+        }))
+    } else {
+        if let Some(c) = &console {
+            c.update(|s| {
+                s.keys_ready = false;
+                s.keys_msg = KEYS_DISABLED_MSG.into();
+            });
+        }
+        None
+    };
 
     let mut pipeline = AudioPipeline::new(cfg.gain, cfg.agc);
     let mut pre_roll: VecDeque<Vec<u8>> = VecDeque::new();
-    let mut typer = StreamingTyper::new();
+    let mut last_partial_sent = String::new();
     let mut active = false;
     let mut current: Option<Arc<StreamSession>> = None;
     let mut current_gen: u64 = 0;
@@ -456,16 +530,36 @@ fn run_daemon(silent: bool) {
     let mut empty_restarts: u32 = 0;
     let mut pending: Option<PendingPress> = None;
     let mut held_scroll: Option<(&'static str, String, Instant)> = None;
-    let mut remote_dead = false;
     let mut running = true;
 
-    while running {
-        // ---- 托盘菜单 / 网页控制台事件 ----
-        while let Ok(ev) = ui_rx.try_recv() {
-            match ev {
+    let handle_event = |ev: AppEvent,
+                            cfg: &mut Config,
+                            remote_handle: &mut Arc<remote::RemoteHandle>,
+                            keys_handle: &mut Option<Arc<keys::KeysHandle>>,
+                            pipeline: &mut AudioPipeline,
+                            pre_roll: &mut VecDeque<Vec<u8>>,
+                            last_partial_sent: &mut String,
+                            active: &mut bool,
+                            current: &mut Option<Arc<StreamSession>>,
+                            current_gen: &mut u64,
+                            connected: &mut bool,
+                            last_remote_msg: &mut String,
+                            error_hide_at: &mut Option<Instant>,
+                            listen_started_at: &mut Option<Instant>,
+                            finish_started_at: &mut Option<Instant>,
+                            release_at: &mut Option<Instant>,
+                            last_audio_at: &mut Option<Instant>,
+                            empty_restarts: &mut u32,
+                            pending: &mut Option<PendingPress>,
+                            held_scroll: &mut Option<(&'static str, String, Instant)>,
+                            running: &mut bool| {
+        match ev {
+            AppEvent::TyperLog(msg) => {
+                logging::info(&format!("语音：⚠ {msg}"));
+            }
+            AppEvent::Ui(uev) => match uev {
                 UiEvent::Quit => {
-                    running = false;
-                    break;
+                    *running = false;
                 }
                 UiEvent::TogglePolish => {
                     cfg.organize = !cfg.organize;
@@ -488,21 +582,22 @@ fn run_daemon(silent: bool) {
                     }
                 }
                 UiEvent::CancelSession => {
-                    let had_session = active || current.is_some();
-                    active = false;
+                    let had_session = *active || current.is_some();
+                    *active = false;
                     if let Some(old) = current.take() {
                         old.cancel();
                     }
                     pipeline.reset();
                     pre_roll.clear();
-                    current_gen = current_gen.wrapping_add(1);
-                    pending = None;
-                    release_at = None;
-                    last_audio_at = None;
-                    empty_restarts = 0;
-                    error_hide_at = None;
-                    listen_started_at = None;
-                    finish_started_at = None;
+                    last_partial_sent.clear();
+                    *current_gen = current_gen.wrapping_add(1);
+                    *pending = None;
+                    *release_at = None;
+                    *last_audio_at = None;
+                    *empty_restarts = 0;
+                    *error_hide_at = None;
+                    *listen_started_at = None;
+                    *finish_started_at = None;
                     if cfg.overlay {
                         overlay.hide();
                     }
@@ -518,65 +613,98 @@ fn run_daemon(silent: bool) {
                         });
                     }
                 }
-                UiEvent::UpdateConfig(mut new_cfg) => {
-                    new_cfg.remote_addr = new_cfg.remote_addr.trim().to_string();
-                    if !new_cfg.remote_addr.is_empty()
-                        && remote::parse_addr(&new_cfg.remote_addr).is_none()
-                    {
-                        logging::info("配置更新被拒绝：遥控器蓝牙地址格式无效");
-                    } else {
-                        new_cfg.app_name = new_cfg.app_name.trim().to_string();
-                        if new_cfg.app_name.is_empty() {
-                            new_cfg.app_name = "com.android.chrome".into();
+                UiEvent::UpdateConfig {
+                    cfg: mut new_cfg,
+                    reply,
+                } => {
+                    if let Err(e) = new_cfg.sanitize() {
+                        logging::info(&format!("配置更新被拒绝：{e}"));
+                        if let Some(tx) = reply {
+                            let _ = tx.send(Err(e));
                         }
-                        if !new_cfg.gain.is_finite() {
-                            new_cfg.gain = 4.0;
+                        return;
+                    }
+                    if let Err(e) = new_cfg.save() {
+                        let msg = format!("保存配置失败：{e}");
+                        logging::info(&msg);
+                        if let Some(tx) = reply {
+                            let _ = tx.send(Err(msg));
                         }
-                        new_cfg.gain = new_cfg.gain.clamp(0.5, 12.0);
-                        let remote_changed = new_cfg.remote_addr != cfg.remote_addr;
-                        cfg = new_cfg;
-                        match cfg.save() {
-                            Ok(()) => logging::info(&format!(
-                                "配置已更新：流式上屏={} 二次纠错={} 悬浮标志={} 增益={:.1} AGC={}",
-                                cfg.streaming, cfg.organize, cfg.overlay, cfg.gain, cfg.agc
-                            )),
-                            Err(e) => logging::info(&format!("保存配置失败：{e}")),
+                        return;
+                    }
+
+                    let remote_changed = new_cfg.remote_addr != cfg.remote_addr;
+                    let keys_toggled = new_cfg.keys_enabled != cfg.keys_enabled;
+                    let att_changed = new_cfg.att_hid_handle != cfg.att_hid_handle;
+                    *cfg = new_cfg;
+                    logging::info(&format!(
+                        "配置已更新：流式上屏={} 二次纠错={} 悬浮标志={} 增益={:.1} AGC={} 按键={} ATT=0x{:04X}",
+                        cfg.streaming,
+                        cfg.organize,
+                        cfg.overlay,
+                        cfg.gain,
+                        cfg.agc,
+                        cfg.keys_enabled,
+                        cfg.att_hid_handle
+                    ));
+                    pipeline.set_params(cfg.gain, cfg.agc);
+                    if !cfg.overlay {
+                        overlay.hide();
+                    }
+                    if remote_changed {
+                        logging::info("遥控器蓝牙地址已更改：正在热重连新遥控器…");
+                        remote_handle.stop();
+                        *connected = false;
+                        last_remote_msg.clear();
+                        let tx = app_tx.clone();
+                        *remote_handle = remote::spawn_remote(cfg.remote_addr.clone(), move |e| {
+                            let _ = tx.send(AppEvent::Remote(e));
+                        });
+                        if let Some(c) = &console {
+                            c.update(|s| {
+                                s.connected = false;
+                                s.remote_msg = "正在连接新遥控器…".into();
+                            });
                         }
-                        pipeline.set_params(cfg.gain, cfg.agc);
-                        if !cfg.overlay {
-                            overlay.hide();
+                    }
+                    if keys_toggled || (cfg.keys_enabled && att_changed) {
+                        if let Some(old_kh) = keys_handle.take() {
+                            old_kh.stop();
                         }
-                        if remote_changed {
-                            logging::info("遥控器蓝牙地址已更改：正在热重连新遥控器…");
-                            remote_handle.stop();
-                            connected = false;
-                            last_remote_msg.clear();
-                            let (new_tx, new_rx) = mpsc::channel();
-                            remote_rx = new_rx;
-                            remote_handle = remote::spawn_remote(cfg.remote_addr.clone(), new_tx);
-                            remote_dead = false;
+                        *held_scroll = None;
+                        if cfg.keys_enabled {
+                            logging::info(&format!(
+                                "普通按键通道热启动（ATT Handle 0x{:04X}）…",
+                                cfg.att_hid_handle
+                            ));
+                            let tx = app_tx.clone();
+                            *keys_handle = Some(keys::spawn_keys(cfg.att_hid_handle, move |e| {
+                                let _ = tx.send(AppEvent::Key(e));
+                            }));
+                        } else {
+                            logging::info("普通按键已禁用：已停止 USBPcap 采集");
                             if let Some(c) = &console {
                                 c.update(|s| {
-                                    s.connected = false;
-                                    s.remote_msg = "正在连接新遥控器…".into();
+                                    s.keys_ready = false;
+                                    s.keys_msg = KEYS_DISABLED_MSG.into();
+                                    s.active_key.clear();
                                 });
                             }
                         }
-                        if let Some(c) = &console {
-                            c.update(|s| s.config = cfg.clone());
-                        }
+                    }
+                    if let Some(c) = &console {
+                        c.update(|s| s.config = cfg.clone());
+                    }
+                    if let Some(tx) = reply {
+                        let _ = tx.send(Ok(()));
                     }
                 }
-            }
-        }
-        if !running {
-            break;
-        }
-
-        // ---- 遥控器普通按键事件（USBPcap 通道）----
-        while let Ok(kev) = keys_rx.try_recv() {
-            match kev {
+            },
+            AppEvent::Key(kev) => match kev {
                 keys::KeyEvent::Ready(info) => {
+                    if !cfg.keys_enabled {
+                        return;
+                    }
                     logging::info(&format!("按键通道已就绪（USBPcap：{info}）"));
                     if let Some(c) = &console {
                         c.update(|s| {
@@ -586,6 +714,9 @@ fn run_daemon(silent: bool) {
                     }
                 }
                 keys::KeyEvent::Unavailable(msg) => {
+                    if !cfg.keys_enabled {
+                        return;
+                    }
                     logging::info(&format!("按键通道未就绪：{msg}"));
                     if let Some(c) = &console {
                         c.update(|s| {
@@ -595,27 +726,30 @@ fn run_daemon(silent: bool) {
                     }
                 }
                 keys::KeyEvent::Down(key_id) => {
+                    if !cfg.keys_enabled {
+                        return;
+                    }
                     if let Some(c) = &console {
                         c.update(|s| {
                             s.last_key = key_id.to_string();
                             s.active_key = key_id.to_string();
                         });
                     }
-                    if !cfg.keys_enabled {
-                        continue;
-                    }
-                    let spec = cfg
-                        .key_map
-                        .get(key_id)
-                        .map(|s| s.trim())
-                        .unwrap_or("");
+                    let spec = cfg.key_map.get(key_id).map(|s| s.trim()).unwrap_or("");
                     if spec.is_empty() {
                         logging::info(&format!("按键：{key_id}（未映射）"));
+                    } else if let Some(rest) =
+                        spec.strip_prefix("TEXT:").or_else(|| spec.strip_prefix("text:"))
+                    {
+                        if !rest.is_empty() {
+                            typer_worker.type_text_async(rest.to_string());
+                            logging::info(&format!("按键：{key_id} → {spec}"));
+                        }
                     } else {
                         let ok = keys::trigger_action(spec);
                         if keys::is_scroll_action(spec) {
                             // 首次延迟 220ms 后进入连续滚屏，轻点只滚一格、按住不放丝滑连滚
-                            held_scroll = Some((
+                            *held_scroll = Some((
                                 key_id,
                                 spec.to_string(),
                                 Instant::now() + Duration::from_millis(220),
@@ -635,43 +769,24 @@ fn run_daemon(silent: bool) {
                             }
                         });
                     }
-                    if held_scroll.as_ref().map(|(k, _, _)| *k == key_id).unwrap_or(false) {
-                        held_scroll = None;
+                    if held_scroll
+                        .as_ref()
+                        .map(|(k, _, _)| *k == key_id)
+                        .unwrap_or(false)
+                    {
+                        *held_scroll = None;
                     }
                 }
-            }
-        }
-
-        // ---- 按住不放连续滚屏（SCROLL_UP / SCROLL_DOWN）----
-        if let Some((_, ref spec, ref mut next_at)) = held_scroll {
-            if cfg.keys_enabled && Instant::now() >= *next_at {
-                let _ = keys::trigger_action(spec);
-                *next_at = Instant::now() + Duration::from_millis(75);
-            }
-        }
-
-        // ---- 识别事件 ----
-        while let Ok(ev) = asr_rx.try_recv() {
-            match ev {
+            },
+            AppEvent::Asr(aev) => match aev {
                 AsrEvent::Partial { gen, text, .. } => {
-                    if gen != current_gen || text.is_empty() {
-                        continue;
+                    if gen != *current_gen || text.is_empty() {
+                        return;
                     }
-                    if cfg.streaming {
-                        let changed = text != typer.typed();
-                        if changed {
-                            let ok = typer.replace_all(&text);
-                            logging::info(&format!("语音：中间 → {text}"));
-                            if typer.focus_lost() {
-                                logging::info(
-                                    "语音：⚠ 检测到焦点已切换窗口，已停止流式退格替换",
-                                );
-                            } else if !ok {
-                                logging::info(
-                                    "语音：⚠ 中间结果注入时 SendInput 未全部成功",
-                                );
-                            }
-                        }
+                    if cfg.streaming && text != *last_partial_sent {
+                        *last_partial_sent = text.clone();
+                        typer_worker.partial(gen, text.clone());
+                        logging::info(&format!("语音：中间 → {text}"));
                     }
                     if let Some(c) = &console {
                         c.update(|s| {
@@ -682,17 +797,11 @@ fn run_daemon(silent: bool) {
                     }
                 }
                 AsrEvent::Done { gen, result } => {
-                    if gen != current_gen {
-                        continue;
+                    if gen != *current_gen {
+                        return;
                     }
-                    // 豆包服务端在一句话或开头短暂静音结束时会自己发 SessionFinished。
-                    // 如果此时遥控器还按着（未收到 0x00）：
-                    //   - 有文字：先把这段定稿，再自动续接下一段；
-                    //   - 无文字且音频流仍活跃：不要熄灭悬浮窗，直接静默续接新会话
-                    //     （防止刚按下还没开口就被服务端 VAD 1 秒秒断）。
-                    let still_held = active && release_at.is_none();
-                    let had_text = result.error.is_none()
-                        && !result.final_text.trim().is_empty();
+                    let still_held = *active && release_at.is_none();
+                    let had_text = result.error.is_none() && !result.final_text.trim().is_empty();
                     let audio_fresh = last_audio_at
                         .map(|t| t.elapsed() < Duration::from_millis(1500))
                         .unwrap_or(false);
@@ -700,53 +809,57 @@ fn run_daemon(silent: bool) {
                         && result.error.is_none()
                         && !had_text
                         && audio_fresh
-                        && empty_restarts < MAX_EMPTY_RESTARTS;
+                        && *empty_restarts < MAX_EMPTY_RESTARTS;
 
-                    current = None;
-                    active = false;
-                    release_at = None;
-                    listen_started_at = None;
-                    finish_started_at = None;
+                    *current = None;
+                    *active = false;
+                    *release_at = None;
+                    *listen_started_at = None;
+                    *finish_started_at = None;
 
                     if silent_restart {
-                        empty_restarts += 1;
-                        error_hide_at = None;
-                        current_gen = current_gen.wrapping_add(1);
-                        let new_gen = current_gen;
-                        typer = StreamingTyper::new();
+                        *empty_restarts += 1;
+                        *error_hide_at = None;
+                        *current_gen = current_gen.wrapping_add(1);
+                        let new_gen = *current_gen;
+                        last_partial_sent.clear();
+                        typer_worker.reset(new_gen);
                         let chunks: Vec<Vec<u8>> = pre_roll.drain(..).collect();
-                        let sess = launch_session(&client, &cfg, &asr_tx, new_gen, chunks);
-                        current = Some(sess);
-                        active = true;
-                        listen_started_at = Some(Instant::now());
+                        let sess = launch_session(&client, cfg, &app_tx, new_gen, chunks);
+                        *current = Some(sess);
+                        *active = true;
+                        *listen_started_at = Some(Instant::now());
                         if cfg.overlay {
                             overlay.show(OverlayState::Listening);
                             overlay.set_level(pipeline.level());
                         }
                         logging::info(&format!(
-                            "语音：服务端静默提前结束，仍按住语音键 —— 自动继续聆听（第 {empty_restarts} 次续接）"
+                            "语音：服务端静默提前结束，仍按住语音键 —— 自动继续聆听（第 {} 次续接）",
+                            *empty_restarts
                         ));
                     } else {
                         handle_done(
+                            gen,
                             result,
-                            &mut typer,
-                            &cfg,
+                            &typer_worker,
+                            cfg,
                             &overlay,
-                            &mut error_hide_at,
+                            error_hide_at,
                             console.as_ref(),
                         );
                         if still_held && had_text {
-                            empty_restarts = 0;
-                            error_hide_at = None;
-                            current_gen = current_gen.wrapping_add(1);
-                            let new_gen = current_gen;
-                            typer = StreamingTyper::new();
+                            *empty_restarts = 0;
+                            *error_hide_at = None;
+                            *current_gen = current_gen.wrapping_add(1);
+                            let new_gen = *current_gen;
+                            last_partial_sent.clear();
+                            typer_worker.reset(new_gen);
                             let chunks: Vec<Vec<u8>> = pre_roll.drain(..).collect();
-                            let sess = launch_session(&client, &cfg, &asr_tx, new_gen, chunks);
-                            current = Some(sess);
-                            active = true;
-                            listen_started_at = Some(Instant::now());
-                            last_audio_at = Some(Instant::now());
+                            let sess = launch_session(&client, cfg, &app_tx, new_gen, chunks);
+                            *current = Some(sess);
+                            *active = true;
+                            *listen_started_at = Some(Instant::now());
+                            *last_audio_at = Some(Instant::now());
                             if cfg.overlay {
                                 overlay.show(OverlayState::Listening);
                                 overlay.set_level(pipeline.level());
@@ -760,14 +873,194 @@ fn run_daemon(silent: bool) {
                             }
                             logging::info("语音：服务端已结束本段，仍按住语音键 —— 自动继续聆听");
                         } else {
-                            empty_restarts = 0;
+                            *empty_restarts = 0;
                         }
                     }
                 }
+            },
+            AppEvent::Remote(rev) => match rev {
+                remote::RemoteEvent::Connected => {
+                    *connected = true;
+                    last_remote_msg.clear();
+                    pipeline.reset();
+                    pre_roll.clear();
+                    overlay.set_level(0.0);
+                    logging::info("遥控器已连接：ATVV 语音服务就绪（按住语音键说话）");
+                    if let Some(c) = &console {
+                        c.update(|s| {
+                            s.connected = true;
+                            s.remote_msg.clear();
+                        });
+                    }
+                }
+                remote::RemoteEvent::Disconnected(msg) => {
+                    if *connected || msg != *last_remote_msg {
+                        logging::info(&format!("遥控器未连接：{msg}"));
+                        *last_remote_msg = msg.clone();
+                    }
+                    *connected = false;
+                    if let Some(c) = &console {
+                        c.update(|s| {
+                            s.connected = false;
+                            s.remote_msg = msg.clone();
+                        });
+                    }
+                    if *active {
+                        logging::info("语音：连接断开 —— 结束本段并等待已收到的内容");
+                        finish_session(active, pipeline, current, cfg, &overlay, true);
+                        *release_at = None;
+                        *listen_started_at = None;
+                        *finish_started_at = Some(Instant::now());
+                        if let Some(c) = &console {
+                            c.update(|s| s.phase = "polishing".into());
+                        }
+                    } else {
+                        pipeline.reset();
+                    }
+                    *pending = None;
+                    pre_roll.clear();
+                    *empty_restarts = 0;
+                }
+                remote::RemoteEvent::Status(bytes) => {
+                    let code = bytes.first().copied().unwrap_or(0xff);
+                    if code == 0x04 {
+                        if current.is_none() && pending.is_none() {
+                            // 空闲时的新一次按下：立刻开新会话
+                            *error_hide_at = None;
+                            *release_at = None;
+                            *empty_restarts = 0;
+                            *current_gen = current_gen.wrapping_add(1);
+                            let gen = *current_gen;
+                            last_partial_sent.clear();
+                            typer_worker.reset(gen);
+                            let chunks: Vec<Vec<u8>> = pre_roll.drain(..).collect();
+                            let sess = launch_session(&client, cfg, &app_tx, gen, chunks);
+                            *current = Some(sess);
+                            *active = true;
+                            *listen_started_at = Some(Instant::now());
+                            *finish_started_at = None;
+                            *last_audio_at = Some(Instant::now());
+                            if cfg.overlay {
+                                overlay.show(OverlayState::Listening);
+                                overlay.set_level(pipeline.level());
+                            }
+                            logging::info("语音：▼ 开始（按住说话）");
+                            if let Some(c) = &console {
+                                c.update(|s| {
+                                    s.phase = "listening".into();
+                                    s.partial.clear();
+                                    s.last_error = None;
+                                });
+                            }
+                        } else if let Some(p) = pending.as_mut() {
+                            // 排队段处于 release_at 宽限期内且在 80ms 回弹防抖内，忽略抖动；否则按重按处理
+                            if p.release_at
+                                .map(|t| t.elapsed() < PRESS_BOUNCE_GUARD)
+                                .unwrap_or(false)
+                            {
+                                return;
+                            }
+                            p.release_at = None;
+                            p.released = false;
+                            p.flushed = false;
+                        } else if release_at
+                            .map(|t| t.elapsed() < PRESS_BOUNCE_GUARD)
+                            .unwrap_or(false)
+                        {
+                            // 刚松手 80ms 内收到的 0x04 多为微动开关回弹抖动，忽略
+                        } else {
+                            // 上一段还在聆听/收尾时又按下了：先收尾上一段，再把新段音频排队缓存起来。
+                            if *active {
+                                logging::info(
+                                    "语音：再次收到按下事件（上一段尚未结束）—— 先收尾上一段，再排队新一段",
+                                );
+                                finish_session(active, pipeline, current, cfg, &overlay, true);
+                                *release_at = None;
+                                *listen_started_at = None;
+                                *finish_started_at = Some(Instant::now());
+                                if let Some(c) = &console {
+                                    c.update(|s| s.phase = "polishing".into());
+                                }
+                            }
+                            let mut audio = VecDeque::new();
+                            while let Some(ch) = pre_roll.pop_front() {
+                                audio.push_back(ch);
+                            }
+                            *pending = Some(PendingPress {
+                                audio,
+                                released: false,
+                                release_at: None,
+                                flushed: false,
+                            });
+                            logging::info("语音：新按下已排队，上一段收尾后立即开始");
+                        }
+                    } else if code == 0x00 {
+                        if *active && release_at.is_none() {
+                            // 不立刻 finish：再收 180ms 尾巴音频，防止最后几帧被切掉
+                            logging::info("语音：▲ 松开（开始校验 / 二次纠错）");
+                            *release_at = Some(Instant::now());
+                            if cfg.overlay {
+                                overlay.set_state(OverlayState::Polishing);
+                            }
+                            if let Some(c) = &console {
+                                c.update(|s| s.phase = "polishing".into());
+                            }
+                        } else if let Some(p) = pending.as_mut() {
+                            if !p.released && p.release_at.is_none() {
+                                p.release_at = Some(Instant::now());
+                                logging::info(
+                                    "语音：▲ 松开（排队段收尾宽限中，等上一段完成后一起识别）",
+                                );
+                            }
+                        }
+                    } else if code == 0x08 || code == 0x0a || code == 0x0b {
+                        // 正常同步帧：按下后依次收到的 0x08 / CAPS(0x0a) / 0x0b，不记日志
+                    } else if code != 0x00 && code != 0x04 {
+                        logging::info(&format!("语音：未识别的状态帧 0x{code:02x}"));
+                    }
+                }
+                remote::RemoteEvent::Audio(bytes) => {
+                    *last_audio_at = Some(Instant::now());
+                    let chunks = pipeline.feed_adpcm(&bytes);
+                    if cfg.overlay && (*active || pending.as_ref().map(|p| !p.flushed).unwrap_or(false))
+                    {
+                        overlay.set_level(pipeline.level());
+                    }
+                    for chunk in chunks {
+                        if *active {
+                            if let Some(sess) = current {
+                                sess.feed(&chunk);
+                            }
+                        } else if let Some(p) = pending.as_mut().filter(|p| !p.flushed) {
+                            while p.audio.len() >= MAX_PENDING_AUDIO_CHUNKS {
+                                p.audio.pop_front();
+                            }
+                            p.audio.push_back(chunk);
+                        } else {
+                            // 按下事件可能比第一帧音频晚到一点：留最近 160ms 音频做 pre-roll
+                            while pre_roll.len() >= 8 {
+                                pre_roll.pop_front();
+                            }
+                            pre_roll.push_back(chunk);
+                        }
+                    }
+                }
+            },
+        }
+    };
+
+    sync_tray_status(&overlay, connected, active, current.is_some(), error_hide_at.is_some());
+
+    while running {
+        // ---- 按住不放连续滚屏（SCROLL_UP / SCROLL_DOWN）----
+        if let Some((_, ref spec, ref mut next_at)) = held_scroll {
+            if cfg.keys_enabled && Instant::now() >= *next_at {
+                let _ = keys::trigger_action(spec);
+                *next_at = Instant::now() + Duration::from_millis(75);
             }
         }
 
-        // ---- 看门狗 1：按住超过上限仍未收到松开事件 → 按松手处理，避免永远停在「聆听中」 ----
+        // ---- 看门狗 1：按住超过上限仍未收到松开事件 → 按松手处理 ----
         if active
             && listen_started_at
                 .map(|t| t.elapsed() >= MAX_LISTEN)
@@ -786,7 +1079,7 @@ fn run_daemon(silent: bool) {
             }
         }
 
-        // ---- 看门狗 2：松手后长时间等不到最终结果 → 取消会话并收起标志，避免永远停在「润色中」 ----
+        // ---- 看门狗 2：松手后长时间等不到最终结果 → 取消会话并收起标志 ----
         if !active && current.is_some() {
             if let Some(t) = finish_started_at {
                 if t.elapsed() >= MAX_POLISH {
@@ -850,16 +1143,31 @@ fn run_daemon(silent: bool) {
             }
         }
 
+        // ---- 排队段松开后的尾部音频宽限：满 180ms 后 flush_partial 并重置 ADPCM ----
+        if let Some(p) = pending.as_mut() {
+            if !p.flushed
+                && p.release_at
+                    .map(|t| t.elapsed() >= RELEASE_TAIL_GRACE)
+                    .unwrap_or(false)
+            {
+                flush_pending_tail(p, &mut pipeline);
+            }
+        }
+
         // ---- 上一段已经收尾（或已超时取消）后，启动排队中的下一段 ----
         if current.is_none() {
-            if let Some(p) = pending.take() {
+            if let Some(mut p) = pending.take() {
+                if p.release_at.is_some() && !p.flushed {
+                    flush_pending_tail(&mut p, &mut pipeline);
+                }
                 error_hide_at = None;
                 release_at = None;
                 empty_restarts = 0;
                 current_gen = current_gen.wrapping_add(1);
                 let gen = current_gen;
-                typer = StreamingTyper::new();
-                let sess = launch_session(&client, &cfg, &asr_tx, gen, p.audio);
+                last_partial_sent.clear();
+                typer_worker.reset(gen);
+                let sess = launch_session(&client, &cfg, &app_tx, gen, p.audio);
                 current = Some(sess);
                 if p.released {
                     // 排队段在启动前就已松开：只收尾缓存的音频，不要把当前 pipeline 残余串进去
@@ -895,7 +1203,7 @@ fn run_daemon(silent: bool) {
             }
         }
 
-        // 错误标志显示 1.5 秒后隐藏
+        // ---- 错误标志显示 1.5 秒后隐藏 ----
         if let Some(t) = error_hide_at {
             if Instant::now() >= t {
                 if cfg.overlay {
@@ -912,182 +1220,135 @@ fn run_daemon(silent: bool) {
             }
         }
 
-        // ---- 遥控器 / 音频事件 ----
-        if remote_dead {
-            // 蓝牙线程已经退出（例如地址未设置/无效）：保持常驻与控制台可用，不要拖垮整个进程
-            std::thread::sleep(Duration::from_millis(15));
-        } else {
-        match remote_rx.recv_timeout(Duration::from_millis(15)) {
-            Ok(remote::RemoteEvent::Connected) => {
-                connected = true;
-                last_remote_msg.clear();
-                pipeline.reset();
-                pre_roll.clear();
-                overlay.set_level(0.0);
-                logging::info("遥控器已连接：ATVV 语音服务就绪（按住语音键说话）");
-                if let Some(c) = &console {
-                    c.update(|s| {
-                        s.connected = true;
-                        s.remote_msg.clear();
-                    });
-                }
+        // 同步托盘图标与提示状态
+        sync_tray_status(
+            &overlay,
+            connected,
+            active,
+            current.is_some(),
+            error_hide_at.is_some(),
+        );
+
+        // ---- 计算所有活跃定时器的最早到期时间；空闲时完全阻塞（0% 待机 CPU）----
+        let mut next_deadline: Option<Instant> = None;
+        if let Some((_, _, next_at)) = &held_scroll {
+            if cfg.keys_enabled {
+                next_deadline = min_deadline(next_deadline, *next_at);
             }
-            Ok(remote::RemoteEvent::Disconnected(msg)) => {
-                if connected || msg != last_remote_msg {
-                    logging::info(&format!("遥控器未连接：{msg}"));
-                    last_remote_msg = msg.clone();
-                }
-                connected = false;
-                if let Some(c) = &console {
-                    c.update(|s| {
-                        s.connected = false;
-                        s.remote_msg = msg.clone();
-                    });
-                }
-                if active {
-                    logging::info("语音：连接断开 —— 结束本段并等待已收到的内容");
-                    finish_session(&mut active, &mut pipeline, &current, &cfg, &overlay, true);
-                    release_at = None;
-                    listen_started_at = None;
-                    finish_started_at = Some(Instant::now());
-                    if let Some(c) = &console {
-                        c.update(|s| s.phase = "polishing".into());
-                    }
-                } else {
-                    pipeline.reset();
-                }
-                pending = None;
-                pre_roll.clear();
-                empty_restarts = 0;
+        }
+        if active {
+            if let Some(t) = listen_started_at {
+                next_deadline = min_deadline(next_deadline, t + MAX_LISTEN);
             }
-            Ok(remote::RemoteEvent::Status(bytes)) => {
-                let code = bytes.first().copied().unwrap_or(0xff);
-                if code == 0x04 {
-                    if current.is_none() && pending.is_none() {
-                        // 空闲时的新一次按下：立刻开新会话
-                        error_hide_at = None;
-                        release_at = None;
-                        empty_restarts = 0;
-                        current_gen = current_gen.wrapping_add(1);
-                        let gen = current_gen;
-                        typer = StreamingTyper::new();
-                        let chunks: Vec<Vec<u8>> = pre_roll.drain(..).collect();
-                        let sess = launch_session(&client, &cfg, &asr_tx, gen, chunks);
-                        current = Some(sess);
-                        active = true;
-                        listen_started_at = Some(Instant::now());
-                        finish_started_at = None;
-                        last_audio_at = Some(Instant::now());
-                        if cfg.overlay {
-                            overlay.show(OverlayState::Listening);
-                            overlay.set_level(pipeline.level());
-                        }
-                        logging::info("语音：▼ 开始（按住说话）");
-                        if let Some(c) = &console {
-                            c.update(|s| {
-                                s.phase = "listening".into();
-                                s.partial.clear();
-                                s.last_error = None;
-                            });
-                        }
-                    } else if let Some(p) = pending.as_mut() {
-                        // 排队中的这一下还按着（或重复按下）
-                        p.released = false;
-                    } else if release_at
-                        .map(|t| t.elapsed() < PRESS_BOUNCE_GUARD)
-                        .unwrap_or(false)
-                    {
-                        // 刚松手 80ms 内收到的 0x04 多为微动开关回弹抖动，忽略
-                    } else {
-                        // 上一段还在聆听/收尾时又按下了：不再取消上一段（那样会丢尾字和
-                        // “占用”报错），先把上一段收尾，再把新段音频排队缓存起来。
-                        if active {
-                            logging::info(
-                                "语音：再次收到按下事件（上一段尚未结束）—— 先收尾上一段，再排队新一段",
-                            );
-                            finish_session(&mut active, &mut pipeline, &current, &cfg, &overlay, true);
-                            release_at = None;
-                            listen_started_at = None;
-                            finish_started_at = Some(Instant::now());
-                            if let Some(c) = &console {
-                                c.update(|s| s.phase = "polishing".into());
-                            }
-                        }
-                        let mut audio = VecDeque::new();
-                        while let Some(ch) = pre_roll.pop_front() {
-                            audio.push_back(ch);
-                        }
-                        pending = Some(PendingPress { audio, released: false });
-                        logging::info("语音：新按下已排队，上一段收尾后立即开始");
-                    }
-                } else if code == 0x00 {
-                    if active && release_at.is_none() {
-                        // 不立刻 finish：再收 180ms 尾巴音频，防止最后几帧被切掉
-                        logging::info("语音：▲ 松开（开始校验 / 二次纠错）");
-                        release_at = Some(Instant::now());
-                        if cfg.overlay {
-                            overlay.set_state(OverlayState::Polishing);
-                        }
-                        if let Some(c) = &console {
-                            c.update(|s| s.phase = "polishing".into());
-                        }
-                    } else if let Some(p) = pending.as_mut() {
-                        if !p.released {
-                            p.released = true;
-                            logging::info("语音：▲ 松开（本段已缓存，等上一段完成后一起识别）");
-                        }
-                    }
-                } else if code == 0x08 || code == 0x0a || code == 0x0b {
-                    // 正常同步帧：按下后依次收到的 0x08 / CAPS(0x0a) / 0x0b，不记日志
-                } else if code != 0x00 && code != 0x04 {
-                    logging::info(&format!("语音：未识别的状态帧 0x{code:02x}"));
-                }
+            if let Some(t) = release_at {
+                next_deadline = min_deadline(next_deadline, t + RELEASE_TAIL_GRACE);
+            } else if let Some(t) = last_audio_at {
+                next_deadline = min_deadline(next_deadline, t + NO_AUDIO_RELEASE);
             }
-            Ok(remote::RemoteEvent::Audio(bytes)) => {
-                last_audio_at = Some(Instant::now());
-                let chunks = pipeline.feed_adpcm(&bytes);
-                if cfg.overlay && (active || pending.is_some()) {
-                    overlay.set_level(pipeline.level());
-                }
-                for chunk in chunks {
-                    if active {
-                        if let Some(sess) = &current {
-                            sess.feed(&chunk);
-                        }
-                    } else if let Some(p) = pending.as_mut() {
-                        while p.audio.len() >= MAX_PENDING_AUDIO_CHUNKS {
-                            p.audio.pop_front();
-                        }
-                        p.audio.push_back(chunk);
-                    } else {
-                        // 按下事件可能比第一帧音频晚到一点：留最近 160ms 音频做 pre-roll
-                        while pre_roll.len() >= 8 {
-                            pre_roll.pop_front();
-                        }
-                        pre_roll.push_back(chunk);
-                    }
-                }
+        } else if current.is_some() {
+            if let Some(t) = finish_started_at {
+                next_deadline = min_deadline(next_deadline, t + MAX_POLISH);
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => {
-                remote_dead = true;
-                logging::info("遥控器线程已停止：请检查蓝牙地址；修改配置后重启 VibeMote");
-                if let Some(c) = &console {
-                    c.update(|s| {
-                        s.connected = false;
-                        s.remote_msg = "遥控器线程已停止".into();
-                    });
+        }
+        if let Some(p) = &pending {
+            if !p.flushed {
+                if let Some(t) = p.release_at {
+                    next_deadline = min_deadline(next_deadline, t + RELEASE_TAIL_GRACE);
                 }
             }
         }
+        if let Some(t) = error_hide_at {
+            next_deadline = min_deadline(next_deadline, t);
+        }
+
+        let first_ev = match next_deadline {
+            None => match app_rx.recv() {
+                Ok(ev) => Some(ev),
+                Err(_) => break,
+            },
+            Some(dl) => {
+                let wait = dl.saturating_duration_since(Instant::now());
+                if wait.is_zero() {
+                    app_rx.try_recv().ok()
+                } else {
+                    match app_rx.recv_timeout(wait) {
+                        Ok(ev) => Some(ev),
+                        Err(RecvTimeoutError::Timeout) => None,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            }
+        };
+
+        if let Some(ev) = first_ev {
+            handle_event(
+                ev,
+                &mut cfg,
+                &mut remote_handle,
+                &mut keys_handle,
+                &mut pipeline,
+                &mut pre_roll,
+                &mut last_partial_sent,
+                &mut active,
+                &mut current,
+                &mut current_gen,
+                &mut connected,
+                &mut last_remote_msg,
+                &mut error_hide_at,
+                &mut listen_started_at,
+                &mut finish_started_at,
+                &mut release_at,
+                &mut last_audio_at,
+                &mut empty_restarts,
+                &mut pending,
+                &mut held_scroll,
+                &mut running,
+            );
+            if !running {
+                break;
+            }
+            while let Ok(ev) = app_rx.try_recv() {
+                handle_event(
+                    ev,
+                    &mut cfg,
+                    &mut remote_handle,
+                    &mut keys_handle,
+                    &mut pipeline,
+                    &mut pre_roll,
+                    &mut last_partial_sent,
+                    &mut active,
+                    &mut current,
+                    &mut current_gen,
+                    &mut connected,
+                    &mut last_remote_msg,
+                    &mut error_hide_at,
+                    &mut listen_started_at,
+                    &mut finish_started_at,
+                    &mut release_at,
+                    &mut last_audio_at,
+                    &mut empty_restarts,
+                    &mut pending,
+                    &mut held_scroll,
+                    &mut running,
+                );
+                if !running {
+                    break;
+                }
+            }
         }
     }
 
     if let Some(sess) = current.take() {
         sess.cancel();
     }
-    keys_handle.stop();
+    if let Some(kh) = keys_handle.take() {
+        kh.stop();
+    }
     remote_handle.stop();
+    typer_worker.stop();
+    if let Some(c) = &console {
+        c.stop();
+    }
     if cfg.overlay {
         overlay.hide();
     }

@@ -3,19 +3,20 @@
 //! 只监听回环地址，风格沿用原 Python 版 vibe-mote 的网页控制台（Radix 配色 + 侧边栏 +
 //! 卡片式布局）；接口只开放本程序实际拥有的能力：状态、语音设置、悬浮标志与日志。
 //! 页面本身内嵌进 exe（`include_str!`），不依赖外部资源。
+//!
+//! 基于 `crate::doubao::shared_runtime()` 的 `tokio::net::TcpListener` 异步运行，
+//! 零额外常驻 OS 线程，支持 `log_seq` 增量日志轮询与配置保存真实回执。
 
 use crate::config::{self, Config};
+use crate::doubao::shared_runtime;
 use crate::logging;
-use crate::overlay::UiEvent;
-use crate::remote;
+use crate::overlay::{UiEmitter, UiEvent};
 use serde_json::{json, Value};
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{oneshot, Notify, Semaphore};
 
 const WEB_HTML: &str = include_str!("../web/index.html");
 const BASE_PORT: u16 = 18787;
@@ -48,22 +49,23 @@ pub struct Snapshot {
 pub struct Console {
     state: Arc<Mutex<Snapshot>>,
     port: u16,
+    stop: Arc<Notify>,
 }
 
 impl Console {
-    /// 绑定 127.0.0.1 端口并启动 HTTP 服务线程。返回 None 表示所有候选端口都绑定失败。
-    pub fn start(cfg: &Config, tx: mpsc::Sender<UiEvent>) -> Option<Console> {
-        let mut bound: Option<(TcpListener, u16)> = None;
-        for offset in 0..MAX_PORT_TRIES {
-            let port = BASE_PORT + offset;
-            match TcpListener::bind(("127.0.0.1", port)) {
-                Ok(l) => {
-                    bound = Some((l, port));
-                    break;
+    /// 绑定 127.0.0.1 端口并在共享 Tokio 运行时上启动异步 HTTP 服务。
+    /// 返回 None 表示所有候选端口都绑定失败。
+    pub fn start(cfg: &Config, on_ui: UiEmitter) -> Option<Console> {
+        let rt = shared_runtime();
+        let bound: Option<(TcpListener, u16)> = rt.block_on(async {
+            for offset in 0..MAX_PORT_TRIES {
+                let port = BASE_PORT + offset;
+                if let Ok(l) = TcpListener::bind(("127.0.0.1", port)).await {
+                    return Some((l, port));
                 }
-                Err(_) => continue,
             }
-        }
+            None
+        });
         let (listener, port) = match bound {
             Some(x) => x,
             None => {
@@ -89,46 +91,48 @@ impl Console {
             exe_dir: config::exe_dir().display().to_string(),
             config: cfg.clone(),
         }));
+        let stop = Arc::new(Notify::new());
         let st = Arc::clone(&state);
-        let active_conns = Arc::new(AtomicUsize::new(0));
-        let spawn = thread::Builder::new()
-            .name("console-http".into())
-            .spawn(move || {
-                for incoming in listener.incoming() {
-                    match incoming {
-                        Ok(stream) => {
-                            if active_conns.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_CONNS {
-                                active_conns.fetch_sub(1, Ordering::AcqRel);
-                                drop(stream);
-                                continue;
+        let stop_rx = Arc::clone(&stop);
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
+
+        rt.spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.notified() => break,
+                    res = listener.accept() => {
+                        match res {
+                            Ok((stream, _peer)) => {
+                                let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                                    drop(stream);
+                                    continue;
+                                };
+                                let st2 = Arc::clone(&st);
+                                let ui2 = Arc::clone(&on_ui);
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    let _ = handle_connection(stream, &st2, &ui2, port).await;
+                                });
                             }
-                            let st2 = Arc::clone(&st);
-                            let tx2 = tx.clone();
-                            let cnt = Arc::clone(&active_conns);
-                            if thread::Builder::new()
-                                .name("console-conn".into())
-                                .spawn(move || {
-                                    let _ = handle_connection(stream, &st2, &tx2, port);
-                                    cnt.fetch_sub(1, Ordering::AcqRel);
-                                })
-                                .is_err()
-                            {
-                                active_conns.fetch_sub(1, Ordering::AcqRel);
+                            Err(_) => {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
                             }
                         }
-                        Err(_) => thread::sleep(Duration::from_millis(50)),
                     }
                 }
-            });
-        if spawn.is_err() {
-            logging::info("网页控制台：HTTP 线程启动失败");
-            return None;
-        }
-        Some(Console { state, port })
+            }
+        });
+
+        Some(Console { state, port, stop })
     }
 
     pub fn url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
+    }
+
+    pub fn stop(&self) {
+        self.stop.notify_one();
     }
 
     pub fn update<F: FnOnce(&mut Snapshot)>(&self, f: F) {
@@ -137,6 +141,12 @@ impl Console {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         f(&mut guard);
+    }
+}
+
+impl Drop for Console {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -150,6 +160,7 @@ fn unix_secs() -> u64 {
 struct Request {
     method: String,
     path: String,
+    query: String,
     host: String,
     origin: String,
     body: Vec<u8>,
@@ -161,13 +172,26 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+fn parse_query_u64(query: &str, key: &str) -> Option<u64> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return v.parse::<u64>().ok();
+            }
+        }
+    }
+    None
+}
+
+async fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
     let mut raw = Vec::with_capacity(4096);
     let mut buf = [0u8; 4096];
     let header_end;
     loop {
-        let n = stream.read(&mut buf).map_err(|e| e.to_string())?;
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+            .await
+            .map_err(|_| "read timeout".to_string())?
+            .map_err(|e| e.to_string())?;
         if n == 0 {
             return Err("empty request".into());
         }
@@ -187,7 +211,10 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
     let mut parts = first.split_whitespace();
     let method = parts.next().unwrap_or("").to_ascii_uppercase();
     let target = parts.next().unwrap_or("/").to_string();
-    let path = target.split('?').next().unwrap_or("/").to_string();
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target, String::new()),
+    };
 
     let mut content_length = 0usize;
     let mut host = String::new();
@@ -210,7 +237,10 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
     }
     let mut body = raw[header_end..].to_vec();
     while body.len() < content_length {
-        let n = stream.read(&mut buf).map_err(|e| e.to_string())?;
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+            .await
+            .map_err(|_| "read body timeout".to_string())?
+            .map_err(|e| e.to_string())?;
         if n == 0 {
             break;
         }
@@ -223,6 +253,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
     Ok(Request {
         method,
         path,
+        query,
         host,
         origin,
         body,
@@ -235,7 +266,7 @@ fn host_is_local(host: &str) -> bool {
     name == "127.0.0.1" || name == "localhost"
 }
 
-fn write_response(
+async fn write_response(
     stream: &mut TcpStream,
     code: u16,
     reason: &str,
@@ -246,12 +277,12 @@ fn write_response(
         "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n",
         body.len()
     );
-    let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(body);
-    let _ = stream.flush();
+    let _ = stream.write_all(head.as_bytes()).await;
+    let _ = stream.write_all(body).await;
+    let _ = stream.flush().await;
 }
 
-fn write_json(stream: &mut TcpStream, code: u16, reason: &str, value: &Value) {
+async fn write_json(stream: &mut TcpStream, code: u16, reason: &str, value: &Value) {
     let body = value.to_string();
     write_response(
         stream,
@@ -259,31 +290,22 @@ fn write_json(stream: &mut TcpStream, code: u16, reason: &str, value: &Value) {
         reason,
         "application/json; charset=utf-8",
         body.as_bytes(),
-    );
+    )
+    .await;
 }
 
-fn bad_request(stream: &mut TcpStream, code: u16, reason: &str, msg: &str) {
-    write_json(stream, code, reason, &json!({ "ok": false, "error": msg }));
+async fn bad_request(stream: &mut TcpStream, code: u16, reason: &str, msg: &str) {
+    write_json(stream, code, reason, &json!({ "ok": false, "error": msg })).await;
 }
 
-fn send_ui(stream: &mut TcpStream, tx: &mpsc::Sender<UiEvent>, event: UiEvent) -> bool {
-    match tx.send(event) {
-        Ok(()) => true,
-        Err(_) => {
-            bad_request(stream, 503, "Service Unavailable", "主程序未响应");
-            false
-        }
-    }
-}
-
-fn handle_connection(
+async fn handle_connection(
     mut stream: TcpStream,
     state: &Arc<Mutex<Snapshot>>,
-    tx: &mpsc::Sender<UiEvent>,
+    on_ui: &UiEmitter,
     port: u16,
 ) -> Result<(), String> {
     let _ = stream.set_nodelay(true);
-    let req = match read_request(&mut stream) {
+    let req = match read_request(&mut stream).await {
         Ok(r) => r,
         Err(_) => return Ok(()),
     };
@@ -293,7 +315,7 @@ fn handle_connection(
         || req.origin == format!("http://127.0.0.1:{port}")
         || req.origin == format!("http://localhost:{port}");
     if !host_is_local(&req.host) || !origin_ok {
-        bad_request(&mut stream, 403, "Forbidden", "只允许本机回环访问");
+        bad_request(&mut stream, 403, "Forbidden", "只允许本机回环访问").await;
         return Ok(());
     }
 
@@ -305,14 +327,17 @@ fn handle_connection(
                 "OK",
                 "text/html; charset=utf-8",
                 WEB_HTML.as_bytes(),
-            );
+            )
+            .await;
         }
         ("GET", "/api/state") => {
             let snap = state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
-            let payload = json!({
+            let client_seq = parse_query_u64(&req.query, "log_seq");
+            let (cur_seq, maybe_logs) = logging::recent_logs_since(client_seq);
+            let mut payload = json!({
                 "connected": snap.connected,
                 "remote_msg": snap.remote_msg,
                 "keys_ready": snap.keys_ready,
@@ -328,45 +353,59 @@ fn handle_connection(
                 "config_path": snap.config_path,
                 "exe_dir": snap.exe_dir,
                 "config": snap.config.clone(),
-                "logs": logging::recent_logs(),
+                "log_seq": cur_seq,
+                "logs_unchanged": maybe_logs.is_none(),
                 "version": env!("CARGO_PKG_VERSION"),
                 "port": port,
                 "pid": std::process::id(),
             });
-            write_json(&mut stream, 200, "OK", &payload);
+            if let Some(logs) = maybe_logs {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("logs".into(), json!(logs));
+                }
+            }
+            write_json(&mut stream, 200, "OK", &payload).await;
         }
         ("POST", "/api/config") => {
             let mut cfg: Config = match serde_json::from_slice(&req.body) {
                 Ok(c) => c,
                 Err(e) => {
-                    bad_request(&mut stream, 400, "Bad Request", &format!("配置格式错误：{e}"));
+                    bad_request(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &format!("配置格式错误：{e}"),
+                    )
+                    .await;
                     return Ok(());
                 }
             };
-            cfg.remote_addr = cfg.remote_addr.trim().to_string();
-            if !cfg.remote_addr.is_empty() && remote::parse_addr(&cfg.remote_addr).is_none() {
-                bad_request(
-                    &mut stream,
-                    400,
-                    "Bad Request",
-                    "遥控器蓝牙地址格式无效（应形如 AA:BB:CC:DD:EE:FF）",
-                );
+            if let Err(msg) = cfg.sanitize() {
+                bad_request(&mut stream, 400, "Bad Request", &msg).await;
                 return Ok(());
             }
-            cfg.app_name = cfg.app_name.trim().to_string();
-            if cfg.app_name.is_empty() {
-                cfg.app_name = "com.android.chrome".into();
+            let (reply_tx, reply_rx) = oneshot::channel::<Result<(), String>>();
+            on_ui(UiEvent::UpdateConfig {
+                cfg,
+                reply: Some(reply_tx),
+            });
+            match tokio::time::timeout(Duration::from_secs(2), reply_rx).await {
+                Ok(Ok(Ok(()))) => {
+                    write_json(&mut stream, 200, "OK", &json!({ "ok": true })).await;
+                }
+                Ok(Ok(Err(e))) => {
+                    bad_request(&mut stream, 500, "Internal Server Error", &e).await;
+                }
+                Ok(Err(_)) | Err(_) => {
+                    bad_request(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        "保存配置超时或主程序未响应",
+                    )
+                    .await;
+                }
             }
-            if !cfg.gain.is_finite() {
-                cfg.gain = 4.0;
-            }
-            cfg.gain = cfg.gain.clamp(0.5, 12.0);
-            let resp = if send_ui(&mut stream, tx, UiEvent::UpdateConfig(cfg)) {
-                json!({ "ok": true })
-            } else {
-                return Ok(());
-            };
-            write_json(&mut stream, 200, "OK", &resp);
         }
         ("POST", "/api/action") => {
             let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
@@ -382,16 +421,16 @@ fn handle_connection(
                         400,
                         "Bad Request",
                         &format!("未知操作：{other}"),
-                    );
+                    )
+                    .await;
                     return Ok(());
                 }
             };
-            if send_ui(&mut stream, tx, event) {
-                write_json(&mut stream, 200, "OK", &json!({ "ok": true }));
-            }
+            on_ui(event);
+            write_json(&mut stream, 200, "OK", &json!({ "ok": true })).await;
         }
         _ => {
-            bad_request(&mut stream, 404, "Not Found", "未知接口");
+            bad_request(&mut stream, 404, "Not Found", "未知接口").await;
         }
     }
     Ok(())

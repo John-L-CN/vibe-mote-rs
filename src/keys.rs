@@ -13,7 +13,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -254,82 +254,176 @@ fn discover_bt_target(exe: &Path) -> Result<(String, String, String), String> {
     fallback.ok_or_else(|| "USBPcap 列表里未找到蓝牙适配器设备".into())
 }
 
-/// 从一帧 USBPcap 数据包中提取当前按住的按键 ID 集合。
-/// 返回 `Some(keys)` 表示这是一帧遥控器按键报告；返回 `None` 表示无关包（如语音/电量/其他设备）。
-pub fn parse_usbpcap_key_packet(pkt: &[u8]) -> Option<Vec<&'static str>> {
-    if pkt.len() < 27 {
-        return None;
-    }
-    let hdr_len = u16::from_le_bytes([pkt[0], pkt[1]]) as usize;
-    let dlen = u32::from_le_bytes([pkt[23], pkt[24], pkt[25], pkt[26]]) as usize;
-    if hdr_len < 27 || hdr_len + dlen > pkt.len() {
-        return None;
-    }
-    let payload = &pkt[hdr_len..hdr_len + dlen];
-    // HCI ACL (4B) + L2CAP header (4B, CID=0x0004 ATT) + ATT opcode 0x1B (Handle Value Notification) + handle (2B)
-    if payload.len() < 11 || payload[6] != 0x04 || payload[7] != 0x00 || payload[8] != 0x1B {
-        return None;
-    }
-    let att_handle = u16::from_le_bytes([payload[9], payload[10]]);
-    let val = &payload[11..];
+/// 有状态的 USBPcap 按键包解析器：
+/// - 校验 USB IN 方向、HCI ACL PB=0x02 首包与长度、L2CAP 长度与 ATT CID/opcode；
+/// - 锁定发出有效按键的 BLE ACL 连接句柄，防止多 BLE 设备共存时误触发，同时在遥控器休眠重连后自动刷新锁定。
+pub struct KeyPacketParser {
+    att_hid_handle: u16,
+    locked_acl_handle: Option<u16>,
+}
 
-    if att_handle == ATT_HID_REPORT_HANDLE && val.len() == 8 {
-        let mut keys = Vec::new();
-        for &b in val {
-            if b != 0 {
+impl KeyPacketParser {
+    pub fn new(att_hid_handle: u16) -> Self {
+        Self {
+            att_hid_handle: if att_hid_handle == 0 {
+                ATT_HID_REPORT_HANDLE
+            } else {
+                att_hid_handle
+            },
+            locked_acl_handle: None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.locked_acl_handle = None;
+    }
+
+    #[cfg(test)]
+    pub fn locked_acl_handle(&self) -> Option<u16> {
+        self.locked_acl_handle
+    }
+
+    /// 从一帧 USBPcap 数据包中提取当前按住的按键 ID 集合。
+    /// 返回 `Some(keys)` 表示这是一帧遥控器按键报告；返回 `None` 表示无关包（如语音/电量/下发包/其他设备）。
+    pub fn parse(&mut self, pkt: &[u8]) -> Option<Vec<&'static str>> {
+        if pkt.len() < 27 {
+            return None;
+        }
+        let hdr_len = u16::from_le_bytes([pkt[0], pkt[1]]) as usize;
+        let dlen = u32::from_le_bytes([pkt[23], pkt[24], pkt[25], pkt[26]]) as usize;
+        if hdr_len < 27 || hdr_len + dlen > pkt.len() {
+            return None;
+        }
+        // 仅接受 Device -> Host (IN) 方向包，过滤 Host -> Device 下发包
+        let is_in = (pkt[16] & 0x01) != 0 || (pkt[21] & 0x80) != 0;
+        if !is_in {
+            return None;
+        }
+
+        let payload = &pkt[hdr_len..hdr_len + dlen];
+        // HCI ACL (4B) + L2CAP header (4B, CID=0x0004 ATT) + ATT opcode 0x1B (Handle Value Notification) + handle (2B)
+        if payload.len() < 11 {
+            return None;
+        }
+        // ACL PB flag 必须为 0x02（首包/完整包），排除 continuation 分片 (0x01)
+        let pb_flag = (payload[1] >> 4) & 0x03;
+        if pb_flag != 0x02 {
+            return None;
+        }
+        let acl_len = u16::from_le_bytes([payload[2], payload[3]]) as usize;
+        if 4 + acl_len != payload.len() {
+            return None;
+        }
+        let l2cap_len = u16::from_le_bytes([payload[4], payload[5]]) as usize;
+        if l2cap_len < 3 || 8 + l2cap_len > payload.len() {
+            return None;
+        }
+        let cid = u16::from_le_bytes([payload[6], payload[7]]);
+        if cid != 0x0004 || payload[8] != 0x1B {
+            return None;
+        }
+
+        let acl_handle = u16::from_le_bytes([payload[0], payload[1]]) & 0x0FFF;
+        let att_handle = u16::from_le_bytes([payload[9], payload[10]]);
+        let val = &payload[11..8 + l2cap_len];
+
+        if att_handle == self.att_hid_handle && val.len() == 8 {
+            let mut has_nonzero = false;
+            let mut keys = Vec::new();
+            for &b in val {
+                if b == 0 {
+                    continue;
+                }
+                has_nonzero = true;
+                if b == 0x09 {
+                    // 0x09 是语音键在 HID 层的伴随码，合法但忽略为普通按键
+                    continue;
+                }
                 if let Some(k) = index_to_key(b) {
                     if !keys.contains(&k) {
                         keys.push(k);
                     }
+                } else {
+                    // 含非法非零字节，非 Chromecast 遥控器报告
+                    return None;
                 }
             }
+            if !has_nonzero {
+                // 全 0 释放包：仅当已锁定且 ACL handle 匹配时接受
+                return if self.locked_acl_handle == Some(acl_handle) {
+                    Some(Vec::new())
+                } else {
+                    None
+                };
+            }
+            // 命中有效非零按键码：刷新锁定 ACL handle（休眠重连后分配新 handle 也能自动恢复）
+            self.locked_acl_handle = Some(acl_handle);
+            return Some(keys);
         }
-        return Some(keys);
-    }
 
-    if val.len() == 3 && val[0] == 0x02 {
-        let usage = u16::from_le_bytes([val[1], val[2]]);
-        if usage == 0 {
-            return Some(Vec::new());
+        if val.len() == 3 && val[0] == 0x02 {
+            if let Some(locked) = self.locked_acl_handle {
+                if acl_handle != locked {
+                    return None;
+                }
+            }
+            let usage = u16::from_le_bytes([val[1], val[2]]);
+            if usage == 0 {
+                return Some(Vec::new());
+            }
+            if let Some(k) = usage_to_key(usage) {
+                return Some(vec![k]);
+            }
         }
-        if let Some(k) = usage_to_key(usage) {
-            return Some(vec![k]);
-        }
-    }
 
-    None
+        None
+    }
 }
 
-pub fn spawn_keys(tx: mpsc::Sender<KeyEvent>) -> Arc<KeysHandle> {
+/// 兼容旧无状态入口：使用默认 `ATT_HID_REPORT_HANDLE` 解析单帧按键包。
+#[allow(dead_code)]
+pub fn parse_usbpcap_key_packet(pkt: &[u8]) -> Option<Vec<&'static str>> {
+    let mut parser = KeyPacketParser::new(ATT_HID_REPORT_HANDLE);
+    parser.parse(pkt)
+}
+
+pub fn spawn_keys<F>(att_hid_handle: u16, on_event: F) -> Arc<KeysHandle>
+where
+    F: Fn(KeyEvent) + Send + Sync + 'static,
+{
     let stop = Arc::new(AtomicBool::new(false));
     let child = Arc::new(Mutex::new(None));
     let stop2 = Arc::clone(&stop);
     let child2 = Arc::clone(&child);
+    let cb: Arc<dyn Fn(KeyEvent) + Send + Sync> = Arc::new(on_event);
     let _ = thread::Builder::new()
         .name("remote-keys".into())
-        .spawn(move || run_loop(tx, stop2, child2));
+        .spawn(move || run_loop(att_hid_handle, cb, stop2, child2));
     Arc::new(KeysHandle { stop, child })
 }
 
 fn run_loop(
-    tx: mpsc::Sender<KeyEvent>,
+    att_hid_handle: u16,
+    on_event: Arc<dyn Fn(KeyEvent) + Send + Sync>,
     stop: Arc<AtomicBool>,
     child_slot: Arc<Mutex<Option<Child>>>,
 ) {
     let Some(exe) = find_usbpcap_exe() else {
-        let _ = tx.send(KeyEvent::Unavailable(
+        on_event(KeyEvent::Unavailable(
             "未安装 USBPcap（仅语音可用，普通按键未接管）".into(),
         ));
         return;
     };
 
+    let mut parser = KeyPacketParser::new(att_hid_handle);
     let mut last_err = String::new();
     while !stop.load(Ordering::Relaxed) {
+        parser.reset();
         let target = match discover_bt_target(&exe) {
             Ok(t) => t,
             Err(e) => {
                 if e != last_err {
-                    let _ = tx.send(KeyEvent::Unavailable(e.clone()));
+                    on_event(KeyEvent::Unavailable(e.clone()));
                     last_err = e;
                 }
                 sleep_interruptible(&stop, 3000);
@@ -348,7 +442,7 @@ fn run_loop(
             Err(e) => {
                 let msg = format!("启动 USBPcap 采集失败：{e}");
                 if msg != last_err {
-                    let _ = tx.send(KeyEvent::Unavailable(msg.clone()));
+                    on_event(KeyEvent::Unavailable(msg.clone()));
                     last_err = msg;
                 }
                 sleep_interruptible(&stop, 3000);
@@ -368,7 +462,7 @@ fn run_loop(
             cleanup_child(&child_slot);
             let msg = "USBPcap 管道打开失败（请确认以管理员身份运行或驱动已生效）".to_string();
             if msg != last_err {
-                let _ = tx.send(KeyEvent::Unavailable(msg.clone()));
+                on_event(KeyEvent::Unavailable(msg.clone()));
                 last_err = msg;
             }
             sleep_interruptible(&stop, 3000);
@@ -376,7 +470,7 @@ fn run_loop(
         }
 
         last_err.clear();
-        let _ = tx.send(KeyEvent::Ready(format!("{iface} · {label}")));
+        on_event(KeyEvent::Ready(format!("{iface} · {label}")));
 
         let mut held: HashSet<&'static str> = HashSet::new();
         let mut phdr = [0u8; 16];
@@ -394,16 +488,16 @@ fn run_loop(
             if stdout.read_exact(&mut pkt).is_err() {
                 break;
             }
-            if let Some(now_keys) = parse_usbpcap_key_packet(&pkt) {
+            if let Some(now_keys) = parser.parse(&pkt) {
                 let next: HashSet<&'static str> = now_keys.into_iter().collect();
                 for &k in &next {
                     if !held.contains(k) {
-                        let _ = tx.send(KeyEvent::Down(k));
+                        on_event(KeyEvent::Down(k));
                     }
                 }
                 for &k in &held {
                     if !next.contains(k) {
-                        let _ = tx.send(KeyEvent::Up(k));
+                        on_event(KeyEvent::Up(k));
                     }
                 }
                 held = next;
@@ -412,7 +506,7 @@ fn run_loop(
 
         // 释放残留按住状态
         for k in held.drain() {
-            let _ = tx.send(KeyEvent::Up(k));
+            on_event(KeyEvent::Up(k));
         }
         cleanup_child(&child_slot);
         if !stop.load(Ordering::Relaxed) {
@@ -613,28 +707,110 @@ pub fn trigger_action(spec: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn build_usbpcap_att_pkt(
+        is_in: bool,
+        acl_handle: u16,
+        pb_flag: u8,
+        att_handle: u16,
+        val: &[u8],
+    ) -> Vec<u8> {
+        let l2cap_len = (3 + val.len()) as u16;
+        let acl_len = (4 + l2cap_len) as u16;
+        let dlen = 4 + acl_len as usize;
+        let mut pkt = vec![0u8; 27 + dlen];
+        pkt[0..2].copy_from_slice(&27u16.to_le_bytes());
+        if is_in {
+            pkt[16] = 0x01; // PDO -> FDO (IN)
+            pkt[21] = 0x82; // Bulk IN endpoint
+        } else {
+            pkt[16] = 0x00; // FDO -> PDO (OUT)
+            pkt[21] = 0x02; // Bulk OUT endpoint
+        }
+        pkt[23..27].copy_from_slice(&(dlen as u32).to_le_bytes());
+
+        let acl_hdr = (acl_handle & 0x0FFF) | (((pb_flag as u16) & 0x03) << 12);
+        let p = &mut pkt[27..];
+        p[0..2].copy_from_slice(&acl_hdr.to_le_bytes());
+        p[2..4].copy_from_slice(&acl_len.to_le_bytes());
+        p[4..6].copy_from_slice(&l2cap_len.to_le_bytes());
+        p[6..8].copy_from_slice(&0x0004u16.to_le_bytes());
+        p[8] = 0x1B;
+        p[9..11].copy_from_slice(&att_handle.to_le_bytes());
+        p[11..11 + val.len()].copy_from_slice(val);
+        pkt
+    }
+
     #[test]
     fn parses_real_chromecast_usbpcap_packets() {
-        // 真实采集的 Up 键包：hdr_len=27, dlen=19, ACL+L2CAP+ATT 0x1B handle=0x0029, VAL=[03 00..00]
-        let mut pkt = vec![0u8; 27 + 19];
-        pkt[0..2].copy_from_slice(&27u16.to_le_bytes());
-        pkt[23..27].copy_from_slice(&19u32.to_le_bytes());
-        let hci = [
-            0x10, 0x20, 0x0f, 0x00, 0x0b, 0x00, 0x04, 0x00, 0x1b, 0x29, 0x00, 0x03, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00,
-        ];
-        pkt[27..].copy_from_slice(&hci);
-        assert_eq!(parse_usbpcap_key_packet(&pkt), Some(vec!["up"]));
+        let mut parser = KeyPacketParser::new(0x0029);
 
-        // 松开包 VAL=[00..00]
-        pkt[27 + 11] = 0x00;
-        assert_eq!(parse_usbpcap_key_packet(&pkt), Some(vec![]));
+        // 未锁定前收到全 0 释放包忽略
+        let rel0 = build_usbpcap_att_pkt(true, 0x0010, 0x02, 0x0029, &[0; 8]);
+        assert_eq!(parser.parse(&rel0), None);
+
+        // 正常 Up 键按下：锁定 ACL handle 0x0010
+        let up_pkt = build_usbpcap_att_pkt(
+            true,
+            0x0010,
+            0x02,
+            0x0029,
+            &[0x03, 0, 0, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(parser.parse(&up_pkt), Some(vec!["up"]));
+        assert_eq!(parser.locked_acl_handle(), Some(0x0010));
+
+        // 已锁定后同 handle 释放包正常识别
+        assert_eq!(parser.parse(&rel0), Some(vec![]));
+
+        // Host -> Device 下发包必须过滤
+        let out_pkt = build_usbpcap_att_pkt(
+            false,
+            0x0010,
+            0x02,
+            0x0029,
+            &[0x03, 0, 0, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(parser.parse(&out_pkt), None);
+
+        // Continuation 分片包 (PB=0x01) 必须过滤
+        let cont_pkt = build_usbpcap_att_pkt(
+            true,
+            0x0010,
+            0x01,
+            0x0029,
+            &[0x03, 0, 0, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(parser.parse(&cont_pkt), None);
+
+        // 错误 ACL 长度包必须过滤
+        let mut bad_len = up_pkt.clone();
+        bad_len[27 + 2] = 0xFF;
+        assert_eq!(parser.parse(&bad_len), None);
 
         // ATVV 状态包 handle=0x003f 应忽略
-        pkt[27 + 9] = 0x3f;
-        pkt.truncate(27 + 12);
-        pkt[23..27].copy_from_slice(&12u32.to_le_bytes());
-        assert_eq!(parse_usbpcap_key_packet(&pkt), None);
+        let atvv_pkt = build_usbpcap_att_pkt(true, 0x0010, 0x02, 0x003F, &[0x04]);
+        assert_eq!(parser.parse(&atvv_pkt), None);
+
+        // 其他 BLE 设备的 3 字节 Consumer Control 媒体键应被锁定 handle 隔离
+        let other_cc = build_usbpcap_att_pkt(true, 0x0022, 0x02, 0x0015, &[0x02, 0xE9, 0x00]);
+        assert_eq!(parser.parse(&other_cc), None);
+        // 同一锁定 handle 的 3 字节 Consumer Control 正常通过
+        let same_cc = build_usbpcap_att_pkt(true, 0x0010, 0x02, 0x0015, &[0x02, 0xE9, 0x00]);
+        assert_eq!(parser.parse(&same_cc), Some(vec!["volup"]));
+
+        // 遥控器休眠重连分配新 ACL handle 0x0033：命中有效非零按键后自动刷新锁定
+        let reconn_pkt = build_usbpcap_att_pkt(
+            true,
+            0x0033,
+            0x02,
+            0x0029,
+            &[0x07, 0, 0, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(parser.parse(&reconn_pkt), Some(vec!["ok"]));
+        assert_eq!(parser.locked_acl_handle(), Some(0x0033));
+
+        // 兼容无状态入口
+        assert_eq!(parse_usbpcap_key_packet(&up_pkt), Some(vec!["up"]));
     }
 
     #[test]
