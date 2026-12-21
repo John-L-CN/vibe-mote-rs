@@ -29,6 +29,9 @@ const MAX_CONCURRENT_CONNS: usize = 32;
 pub struct Snapshot {
     pub connected: bool,
     pub remote_msg: String,
+    pub keys_ready: bool,
+    pub keys_msg: String,
+    pub last_key: String,
     /// idle | listening | polishing | error
     pub phase: String,
     pub partial: String,
@@ -71,6 +74,9 @@ impl Console {
         let state = Arc::new(Mutex::new(Snapshot {
             connected: false,
             remote_msg: String::new(),
+            keys_ready: false,
+            keys_msg: String::new(),
+            last_key: String::new(),
             phase: "idle".into(),
             partial: String::new(),
             last_text: String::new(),
@@ -307,6 +313,9 @@ fn handle_connection(
             let payload = json!({
                 "connected": snap.connected,
                 "remote_msg": snap.remote_msg,
+                "keys_ready": snap.keys_ready,
+                "keys_msg": snap.keys_msg,
+                "last_key": snap.last_key,
                 "phase": snap.phase,
                 "partial": snap.partial,
                 "last_text": snap.last_text,
