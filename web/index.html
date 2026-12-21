@@ -457,14 +457,14 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
           <div class="row" style="margin-top:16px">
             <button class="btn primary" type="button" data-save>保存语音设置</button>
           </div>
-          <div class="hint">增益与 AGC 在下一次按下语音键时生效。</div>
+          <div class="hint">增益与 AGC 保存后立即热生效，下一次按下语音键即按新参数处理。</div>
         </div>
 
         <div class="card">
           <div class="card-title">链路说明</div>
           <p class="note">
-            遥控器麦克风 → BLE ATVV（ADPCM）→ 16 kHz PCM → 豆包输入法 ASR WebSocket 流式识别 → SendInput 上屏 → 松手后豆包二次纠错。<br>
-            全程不依赖虚拟声卡、输入法注入或管理员权限。
+            遥控器麦克风 → BLE ATVV（ADPCM）→ 16 kHz PCM → 豆包输入法 ASR WebSocket 流式识别 → 独立串行线程 SendInput 上屏 → 松手后豆包二次纠错。<br>
+            语音链路不依赖虚拟声卡、输入法注入或管理员权限；普通按键通过 USBPcap 旁路原生接管，可在「按键」页随时热启停。
           </p>
         </div>
       </section>
@@ -584,7 +584,15 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
               <input type="text" id="remote_addr" class="inline-input" placeholder="AA:BB:CC:DD:EE:FF" spellcheck="false">
               <button class="btn primary" type="button" data-save>保存</button>
             </div>
-            <div class="hint">形如 <code>47:54:51:4C:AE:A3</code>。修改蓝牙地址后需要重启 VibeMote 才会重新连接。</div>
+            <div class="hint">形如 <code>47:54:51:4C:AE:A3</code>。保存后将自动热重连新遥控器，无需重启。</div>
+          </div>
+          <div class="field" style="margin-top:14px">
+            <label for="att_hid_handle">按键 ATT Handle（十六进制）</label>
+            <div class="row">
+              <input type="text" id="att_hid_handle" class="inline-input" placeholder="0x0029" value="0x0029" spellcheck="false">
+              <button class="btn primary" type="button" data-save>保存</button>
+            </div>
+            <div class="hint">Chromecast Remote 默认 <code>0x0029</code>；若更换其他遥控器固件导致按键句柄不同可在此调整，保存后热重启按键采集。</div>
           </div>
         </div>
 
@@ -639,6 +647,8 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
   var dirty = false;
   var syncSuppressUntil = 0;
   var lastLogs = null;
+  var lastLogSeq = null;
+  var lastKeyTableSig = '';
   var refreshing = false;
   var networkDown = false;
   var PAGE_TITLES = { status: '状态', voice: '语音', keys: '按键', settings: '设置', log: '日志' };
@@ -714,10 +724,24 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
   }
   function renderKeyVisuals(){
     var activeKey = (S && S.active_key) ? S.active_key : '';
+    // 高频轮询路径：仅切换实体按键实时高亮，不触碰表格 DOM
+    $$('[data-rkey]').forEach(function(btn){
+      var id = btn.getAttribute('data-rkey');
+      btn.classList.toggle('active', activeKey === id);
+    });
+
+    var sigParts = [selectedKey];
+    for (var i = 0; i < KEY_DEFS.length; i++) {
+      var k = KEY_DEFS[i][0];
+      sigParts.push(k + '=' + (keyMapState[k] || ''));
+    }
+    var sig = sigParts.join('|');
+    if (sig === lastKeyTableSig) return;
+    lastKeyTableSig = sig;
+
     $$('[data-rkey]').forEach(function(btn){
       var id = btn.getAttribute('data-rkey');
       btn.classList.toggle('selected', id === selectedKey);
-      btn.classList.toggle('active', activeKey === id);
       var lab = btn.querySelector('[data-rlabel]');
       if (lab) lab.textContent = describeAction(keyMapState[id])[0];
     });
@@ -738,10 +762,15 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
         rows += '<tr data-gkey="' + id + '"' + cls + '><td><b>' + name + '</b></td><td>' + code + '</td><td>' + desc.replace(/</g,'&lt;') + '</td></tr>';
       });
       tbody.innerHTML = rows;
-      $$('[data-gkey]').forEach(function(tr){
-        tr.addEventListener('click', function(){ selectRemoteKey(tr.getAttribute('data-gkey')); });
-      });
     }
+  }
+  // 一次性事件委托：避免每次渲染重新绑定行点击监听
+  var keyGuideBodyEl = document.getElementById('keyGuideBody');
+  if (keyGuideBodyEl) {
+    keyGuideBodyEl.addEventListener('click', function(e){
+      var tr = e.target && e.target.closest ? e.target.closest('tr[data-gkey]') : null;
+      if (tr) selectRemoteKey(tr.getAttribute('data-gkey'));
+    });
   }
   function selectRemoteKey(id){
     selectedKey = id;
@@ -834,9 +863,39 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
   });
 
   /* ---------- 表单 ---------- */
-  var CONFIG_IDS = ['remote_addr','streaming','organize','space_cn_en_nb','space_newline','app_name','gain','agc','overlay','keys_enabled'];
+  var CONFIG_IDS = ['remote_addr','att_hid_handle','streaming','organize','space_cn_en_nb','space_newline','app_name','gain','agc','overlay','keys_enabled'];
   function el(id){ return document.getElementById(id); }
+  function formatAttHandle(v){
+    var n = Number(v);
+    if (!isFinite(n) || n <= 0 || n > 0xFFFF) n = 0x0029;
+    return '0x' + Math.floor(n).toString(16).toUpperCase().padStart(4, '0');
+  }
+  function parseAttHandleInput(raw){
+    var s = (raw || '').trim();
+    if (!s) return 0x0029;
+    var m = s.match(/^(?:0x)?([0-9a-fA-F]{1,4})$/i);
+    if (!m) return null;
+    var n = parseInt(m[1], 16);
+    if (!isFinite(n) || n < 1 || n > 0xFFFF) return null;
+    return n;
+  }
+  function syncGainState(){
+    var gainEl = el('gain');
+    var agcEl = el('agc');
+    var valEl = el('gainVal');
+    if (!gainEl || !agcEl || !valEl) return;
+    var agcOn = !!agcEl.checked;
+    gainEl.disabled = agcOn;
+    var base = Number(gainEl.value).toFixed(1) + '×';
+    valEl.textContent = agcOn ? (base + '（由 AGC 自动接管）') : base;
+  }
   function collectConfig(){
+    var attInput = el('att_hid_handle');
+    var attHandle = parseAttHandleInput(attInput ? attInput.value : '0x0029');
+    if (attHandle === null) {
+      toast('按键 ATT Handle 格式无效（请输入 0x0001 ~ 0xFFFF 之间的十六进制数）', true);
+      return null;
+    }
     var gain = parseFloat(el('gain').value);
     if (!isFinite(gain)) gain = 4;
     var key_map = {};
@@ -845,6 +904,7 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
     });
     return {
       remote_addr: el('remote_addr').value.trim(),
+      att_hid_handle: attHandle,
       streaming: el('streaming').checked,
       organize: el('organize').checked,
       space_cn_en_nb: el('space_cn_en_nb').checked,
@@ -861,14 +921,15 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
     if (!S || dirty || Date.now() < syncSuppressUntil) return;
     var c = S.config || {};
     el('remote_addr').value = c.remote_addr || '';
+    if (el('att_hid_handle')) el('att_hid_handle').value = formatAttHandle(c.att_hid_handle);
     el('streaming').checked = !!c.streaming;
     el('organize').checked = !!c.organize;
     el('space_cn_en_nb').checked = !!c.space_cn_en_nb;
     el('space_newline').checked = !!c.space_newline;
     el('app_name').value = c.app_name || '';
     el('gain').value = isFinite(c.gain) ? c.gain : 4;
-    el('gainVal').textContent = Number(el('gain').value).toFixed(1) + '×';
     el('agc').checked = !!c.agc;
+    syncGainState();
     el('overlay').checked = !!c.overlay;
     el('keys_enabled').checked = c.keys_enabled !== false;
     var km = c.key_map || {};
@@ -882,12 +943,16 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
     if (!node) return;
     node.addEventListener('input', function(){
       dirty = true;
-      if (id === 'gain') el('gainVal').textContent = Number(node.value).toFixed(1) + '×';
+      if (id === 'gain') syncGainState();
     });
-    node.addEventListener('change', function(){ dirty = true; });
+    node.addEventListener('change', function(){
+      dirty = true;
+      if (id === 'agc') syncGainState();
+    });
   });
   function saveConfig(){
     var cfg = collectConfig();
+    if (!cfg) return;
     api('/api/config', { method: 'POST', body: JSON.stringify(cfg) }).then(function(){
       dirty = false;
       if (S) S.config = cfg;
@@ -1011,7 +1076,9 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
 
     syncForm();
     renderKeyVisuals();
-    renderLogs();
+    if (!S.logs_unchanged) {
+      renderLogs();
+    }
   }
 
   function renderLogs(){
@@ -1043,9 +1110,11 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
   function refresh(){
     if (refreshing) return Promise.resolve();
     refreshing = true;
-    return api('/api/state').then(function(data){
+    var url = (lastLogSeq !== null) ? ('/api/state?log_seq=' + lastLogSeq) : '/api/state';
+    return api(url).then(function(data){
       if (!data) return;
       networkDown = false;
+      if (typeof data.log_seq === 'number') lastLogSeq = data.log_seq;
       S = data;
       render();
     }).catch(function(e){
@@ -1070,7 +1139,7 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
     }).catch(function(e){ toast(e.message, true); });
   });
   $('#btnRefresh').addEventListener('click', function(){ refresh(); toast('已刷新'); });
-  $('#btnRefreshLog').addEventListener('click', function(){ lastLogs = null; refresh(); });
+  $('#btnRefreshLog').addEventListener('click', function(){ lastLogSeq = null; lastLogs = null; refresh(); });
   $('#btnOpenLog').addEventListener('click', function(){
     api('/api/action', { method: 'POST', body: JSON.stringify({ action: 'open_log' }) }).then(function(){
       toast('已用记事本打开日志');

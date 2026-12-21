@@ -11,11 +11,11 @@
 //! 线程模型：一个后台线程负责连接/重连，WinRT 通知回调里只做"拷出字节 → mpsc 发送"。
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use windows::core::{GUID, Ref};
+use windows::core::{IInspectable, Ref, GUID};
 use windows::Devices::Bluetooth::GenericAttributeProfile::{
     GattCharacteristic, GattClientCharacteristicConfigurationDescriptorValue,
     GattCommunicationStatus, GattValueChangedEventArgs, GattWriteOption,
@@ -42,11 +42,15 @@ pub enum RemoteEvent {
 
 pub struct RemoteHandle {
     stop: Arc<AtomicBool>,
+    wake: Arc<(Mutex<()>, Condvar)>,
 }
 
 impl RemoteHandle {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        let (lock, cv) = &*self.wake;
+        let _g = lock.lock();
+        cv.notify_all();
     }
 }
 
@@ -67,47 +71,54 @@ pub fn parse_addr(s: &str) -> Option<u64> {
     u64::from_str_radix(&clean, 16).ok()
 }
 
-pub fn spawn_remote(addr: String, tx: mpsc::Sender<RemoteEvent>) -> Arc<RemoteHandle> {
+pub fn spawn_remote<F>(addr: String, on_event: F) -> Arc<RemoteHandle>
+where
+    F: Fn(RemoteEvent) + Send + Sync + 'static,
+{
     let stop = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new((Mutex::new(()), Condvar::new()));
     let stop2 = Arc::clone(&stop);
+    let wake2 = Arc::clone(&wake);
+    let cb: Arc<dyn Fn(RemoteEvent) + Send + Sync> = Arc::new(on_event);
     let _ = thread::Builder::new()
         .name("remote-ble".into())
-        .spawn(move || run(addr, tx, stop2));
-    Arc::new(RemoteHandle { stop })
+        .spawn(move || run(addr, cb, stop2, wake2));
+    Arc::new(RemoteHandle { stop, wake })
 }
 
-fn run(addr: String, tx: mpsc::Sender<RemoteEvent>, stop: Arc<AtomicBool>) {
+fn run(
+    addr: String,
+    on_event: Arc<dyn Fn(RemoteEvent) + Send + Sync>,
+    stop: Arc<AtomicBool>,
+    wake: Arc<(Mutex<()>, Condvar)>,
+) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let Some(address) = parse_addr(&addr) else {
-        let _ = tx.send(RemoteEvent::Disconnected(format!(
+        on_event(RemoteEvent::Disconnected(format!(
             "遥控器地址无效：{addr:?}（应形如 47:54:51:4C:AE:A3）"
         )));
         return;
     };
     let mut backoff = Duration::from_millis(900);
     while !stop.load(Ordering::Relaxed) {
-        match connect_once(address, &tx, &stop) {
+        match connect_once(address, &on_event, &stop, &wake) {
             Ok(()) => {
-                let _ = tx.send(RemoteEvent::Disconnected("连接已断开".into()));
+                on_event(RemoteEvent::Disconnected("连接已断开".into()));
                 backoff = Duration::from_millis(700);
             }
             Err(e) => {
-                let _ = tx.send(RemoteEvent::Disconnected(e));
+                on_event(RemoteEvent::Disconnected(e));
             }
         }
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        // 可被 stop 打断的退避等待
-        let mut waited = 0u64;
-        let ms = backoff.as_millis() as u64;
-        while waited < ms && !stop.load(Ordering::Relaxed) {
-            let step = (ms - waited).min(100);
-            thread::sleep(Duration::from_millis(step));
-            waited += step;
-        }
+        // 可被 stop 立即唤醒打断的退避等待
+        let (lock, cv) = &*wake;
+        let g = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = cv.wait_timeout_while(g, backoff, |_| !stop.load(Ordering::Relaxed));
         backoff = (backoff * 3 / 2).min(Duration::from_millis(3000));
     }
 }
@@ -129,15 +140,16 @@ fn status_ok(s: GattCommunicationStatus) -> bool {
 
 fn connect_once(
     address: u64,
-    tx: &mpsc::Sender<RemoteEvent>,
+    on_event: &Arc<dyn Fn(RemoteEvent) + Send + Sync>,
     stop: &Arc<AtomicBool>,
+    wake: &Arc<(Mutex<()>, Condvar)>,
 ) -> Result<(), String> {
     unsafe {
         let device = BluetoothLEDevice::FromBluetoothAddressAsync(address)
             .map_err(|e| format!("取蓝牙设备失败：{e}"))?
             .join()
             .map_err(|e| format!("取蓝牙设备失败：{e}"))?;
-        let res = connect_with_device(&device, tx, stop);
+        let res = connect_with_device(&device, on_event, stop, wake);
         let _ = device.Close();
         res
     }
@@ -145,8 +157,9 @@ fn connect_once(
 
 unsafe fn connect_with_device(
     device: &BluetoothLEDevice,
-    tx: &mpsc::Sender<RemoteEvent>,
+    on_event: &Arc<dyn Fn(RemoteEvent) + Send + Sync>,
     stop: &Arc<AtomicBool>,
+    wake: &Arc<(Mutex<()>, Condvar)>,
 ) -> Result<(), String> {
     let want_svc = GUID::from_u128(ATVV_SERVICE);
     // ★ 必须 Uncached：Windows 的 GATT 缓存会返回过期的服务/特征表，后续读写报
@@ -244,8 +257,8 @@ unsafe fn connect_with_device(
             return Err(format!("订阅状态通知失败（status={}）", st.0));
         }
 
-        // 通知回调：只拷字节并丢进 channel（不阻塞 WinRT 线程）
-        let tx_a = tx.clone();
+        // 通知回调：只拷字节并直接回调（不阻塞 WinRT 线程）
+        let cb_a = Arc::clone(on_event);
         let audio_token = audio_chr
             .ValueChanged(&TypedEventHandler::<
                 GattCharacteristic,
@@ -256,7 +269,7 @@ unsafe fn connect_with_device(
                     if let Some(args) = args.as_ref() {
                         if let Ok(buf) = args.CharacteristicValue() {
                             if let Some(v) = read_buffer(&buf) {
-                                let _ = tx_a.send(RemoteEvent::Audio(v));
+                                cb_a(RemoteEvent::Audio(v));
                             }
                         }
                     }
@@ -264,7 +277,7 @@ unsafe fn connect_with_device(
                 },
             ))
             .map_err(|e| format!("挂音频通知回调失败：{e}"))?;
-        let tx_c = tx.clone();
+        let cb_c = Arc::clone(on_event);
         let ctl_token = match ctl_chr.ValueChanged(&TypedEventHandler::<
             GattCharacteristic,
             GattValueChangedEventArgs,
@@ -273,7 +286,7 @@ unsafe fn connect_with_device(
                 if let Some(args) = args.as_ref() {
                     if let Ok(buf) = args.CharacteristicValue() {
                         if let Some(v) = read_buffer(&buf) {
-                            let _ = tx_c.send(RemoteEvent::Status(v));
+                            cb_c(RemoteEvent::Status(v));
                         }
                     }
                 }
@@ -286,6 +299,29 @@ unsafe fn connect_with_device(
                 return Err(format!("挂状态通知回调失败：{e}"));
             }
         };
+
+        // 订阅 BLE 连接状态变化事件，断线立即唤醒等待线程（替代 300ms 轮询）
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let disc_cb = Arc::clone(&disconnected);
+        let wake_cb = Arc::clone(wake);
+        let conn_token = device
+            .ConnectionStatusChanged(&TypedEventHandler::<BluetoothLEDevice, IInspectable>::new(
+                move |sender: Ref<BluetoothLEDevice>, _args: Ref<IInspectable>| {
+                    let is_disc = sender
+                        .as_ref()
+                        .and_then(|d| d.ConnectionStatus().ok())
+                        .map(|s| s == BluetoothConnectionStatus::Disconnected)
+                        .unwrap_or(false);
+                    if is_disc {
+                        disc_cb.store(true, Ordering::SeqCst);
+                        let (lock, cv) = &*wake_cb;
+                        let _g = lock.lock();
+                        cv.notify_all();
+                    }
+                    Ok(())
+                },
+            ))
+            .ok();
 
         // GET_CAPS：让遥控器进入录音态
         let run_res = (|| -> Result<(), String> {
@@ -300,32 +336,33 @@ unsafe fn connect_with_device(
                 return Err(format!("发送 GET_CAPS 失败（status={}）", st.0));
             }
 
-            let _ = tx.send(RemoteEvent::Connected);
+            on_event(RemoteEvent::Connected);
 
-            // 保持连接：轮询连接状态；掉线就返回重连。保持各 WinRT 对象存活到循环结束。
-            let mut miss = 0u32;
+            // 事件驱动等待断线或停止；带 5s 低频兜底检查避免极端 WinRT 漏事件。
+            let (lock, cv) = &**wake;
             loop {
-                if stop.load(Ordering::Relaxed) {
+                if stop.load(Ordering::Relaxed) || disconnected.load(Ordering::Relaxed) {
                     break;
                 }
                 let connected = device
                     .ConnectionStatus()
                     .map(|s| s == BluetoothConnectionStatus::Connected)
                     .unwrap_or(false);
-                if connected {
-                    miss = 0;
-                } else {
-                    miss += 1;
-                    if miss >= 3 {
-                        break;
-                    }
+                if !connected {
+                    break;
                 }
-                thread::sleep(Duration::from_millis(300));
+                let g = lock.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cv.wait_timeout_while(g, Duration::from_secs(5), |_| {
+                    !stop.load(Ordering::Relaxed) && !disconnected.load(Ordering::Relaxed)
+                });
             }
             Ok(())
         })();
 
         // 显式注销 WinRT 回调，避免重连时残留幽灵占用（GATT status=3 / AccessDenied）
+        if let Some(tok) = conn_token {
+            let _ = device.RemoveConnectionStatusChanged(tok);
+        }
         let _ = audio_chr.RemoveValueChanged(audio_token);
         let _ = ctl_chr.RemoveValueChanged(ctl_token);
         run_res

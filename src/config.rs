@@ -11,6 +11,50 @@ fn default_true() -> bool {
     true
 }
 
+fn default_att_hid_handle() -> u16 {
+    0x0029
+}
+
+/// 解析 ATT HID Handle：兼容 `"0x0029"` / `"0X0029"` / `"0029"` / `"29"` 等
+/// 字符串（统一按 16 进制解析，trim 后空串回退默认值）。
+pub fn parse_att_hid_handle(s: &str) -> Result<u16, String> {
+    let t = s.trim();
+    if t.is_empty() {
+        return Ok(default_att_hid_handle());
+    }
+    let hex = t
+        .strip_prefix("0x")
+        .or_else(|| t.strip_prefix("0X"))
+        .unwrap_or(t);
+    if hex.is_empty() {
+        return Err(format!("无效的 att_hid_handle '{s}'"));
+    }
+    let v = u32::from_str_radix(hex, 16)
+        .map_err(|e| format!("无效的 att_hid_handle '{s}': {e}"))?;
+    u16::try_from(v).map_err(|_| format!("att_hid_handle '{s}' 超出 u16 范围"))
+}
+
+fn deserialize_att_hid_handle<'de, D>(deserializer: D) -> Result<u16, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Value::deserialize(deserializer)?;
+    match v {
+        Value::Null => Ok(default_att_hid_handle()),
+        Value::Number(n) => {
+            let i = n
+                .as_u64()
+                .ok_or_else(|| serde::de::Error::custom("att_hid_handle 必须是非负整数"))?;
+            u16::try_from(i)
+                .map_err(|_| serde::de::Error::custom(format!("att_hid_handle {i} 超出 u16 范围")))
+        }
+        Value::String(s) => parse_att_hid_handle(&s).map_err(serde::de::Error::custom),
+        _ => Err(serde::de::Error::custom(
+            "att_hid_handle 必须是整数或十六进制字符串",
+        )),
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
     pub remote_addr: String,
@@ -31,6 +75,12 @@ pub struct Config {
     /// 按键 ID -> 快捷键动作（如 "CTRL+C" / "VOLUME_UP" / "SCROLL_DOWN" / ""）
     #[serde(default = "crate::keys::default_key_map")]
     pub key_map: BTreeMap<String, String>,
+    /// ATT HID Handle（遥控器特征值句柄），如 0x0029
+    #[serde(
+        default = "default_att_hid_handle",
+        deserialize_with = "deserialize_att_hid_handle"
+    )]
+    pub att_hid_handle: u16,
 }
 
 impl Default for Config {
@@ -47,6 +97,7 @@ impl Default for Config {
             overlay: true,
             keys_enabled: true,
             key_map: crate::keys::default_key_map(),
+            att_hid_handle: default_att_hid_handle(),
         }
     }
 }
@@ -127,6 +178,27 @@ impl Config {
                 cfg.agc = x;
             }
         }
+        if let Some(n) = v.get("att_hid_handle") {
+            match n {
+                Value::Number(num) => {
+                    if let Some(i) = num.as_u64() {
+                        if let Ok(h) = u16::try_from(i) {
+                            if h != 0 {
+                                cfg.att_hid_handle = h;
+                            }
+                        }
+                    }
+                }
+                Value::String(s) => {
+                    if let Ok(h) = parse_att_hid_handle(s) {
+                        if h != 0 {
+                            cfg.att_hid_handle = h;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         if let Some(d) = v.get("doubao") {
             if let Some(x) = d.get("organize").and_then(|x| x.as_bool()) {
                 cfg.organize = x;
@@ -139,6 +211,38 @@ impl Config {
             }
         }
         cfg
+    }
+
+    /// 统一配置清洗与校验：供控制台 API 与主线程复用。
+    pub fn sanitize(&mut self) -> Result<(), String> {
+        self.remote_addr = self.remote_addr.trim().to_string();
+        if !self.remote_addr.is_empty() && crate::remote::parse_addr(&self.remote_addr).is_none() {
+            return Err("遥控器蓝牙地址格式无效（应形如 AA:BB:CC:DD:EE:FF）".into());
+        }
+        self.app_name = self.app_name.trim().to_string();
+        if self.app_name.is_empty() {
+            self.app_name = "com.android.chrome".into();
+        }
+        if !self.gain.is_finite() {
+            self.gain = 4.0;
+        }
+        self.gain = self.gain.clamp(0.5, 12.0);
+        if self.att_hid_handle == 0 {
+            self.att_hid_handle = default_att_hid_handle();
+        }
+        self.key_map = self
+            .key_map
+            .iter()
+            .filter_map(|(k, v)| {
+                let kt = k.trim();
+                if kt.is_empty() {
+                    None
+                } else {
+                    Some((kt.to_string(), v.trim().to_string()))
+                }
+            })
+            .collect();
+        Ok(())
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -154,5 +258,79 @@ impl Config {
             return Err(e.to_string());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_att_hid_handle_variants() {
+        let base = r#"{
+            "remote_addr": "",
+            "streaming": true,
+            "organize": true,
+            "space_cn_en_nb": false,
+            "space_newline": false,
+            "app_name": "com.android.chrome",
+            "gain": 4.0,
+            "agc": true,
+            "overlay": true
+        }"#;
+        let c_default: Config = serde_json::from_str(base).unwrap();
+        assert_eq!(c_default.att_hid_handle, 0x0029);
+
+        let j_num = base.replace("\"overlay\": true", "\"overlay\": true, \"att_hid_handle\": 41");
+        let c_num: Config = serde_json::from_str(&j_num).unwrap();
+        assert_eq!(c_num.att_hid_handle, 0x0029);
+
+        let j_hex = base.replace(
+            "\"overlay\": true",
+            "\"overlay\": true, \"att_hid_handle\": \"0x003A\"",
+        );
+        let c_hex: Config = serde_json::from_str(&j_hex).unwrap();
+        assert_eq!(c_hex.att_hid_handle, 0x003A);
+
+        let j_plain = base.replace(
+            "\"overlay\": true",
+            "\"overlay\": true, \"att_hid_handle\": \"002b\"",
+        );
+        let c_plain: Config = serde_json::from_str(&j_plain).unwrap();
+        assert_eq!(c_plain.att_hid_handle, 0x002B);
+    }
+
+    #[test]
+    fn sanitize_validates_and_normalizes_fields() {
+        let mut cfg = Config {
+            remote_addr: "  47:54:51:4C:AE:A3  ".into(),
+            app_name: "   ".into(),
+            gain: f32::NAN,
+            att_hid_handle: 0,
+            ..Config::default()
+        };
+        cfg.key_map.clear();
+        cfg.key_map.insert(" up ".into(), " SCROLL_UP ".into());
+        assert!(cfg.sanitize().is_ok());
+        assert_eq!(cfg.remote_addr, "47:54:51:4C:AE:A3");
+        assert_eq!(cfg.app_name, "com.android.chrome");
+        assert_eq!(cfg.gain, 4.0);
+        assert_eq!(cfg.att_hid_handle, 0x0029);
+        assert_eq!(cfg.key_map.get("up").map(String::as_str), Some("SCROLL_UP"));
+
+        cfg.gain = 99.0;
+        assert!(cfg.sanitize().is_ok());
+        assert_eq!(cfg.gain, 12.0);
+
+        cfg.gain = 0.1;
+        assert!(cfg.sanitize().is_ok());
+        assert_eq!(cfg.gain, 0.5);
+
+        cfg.remote_addr = "not-a-mac".into();
+        assert!(cfg.sanitize().is_err());
+
+        cfg.remote_addr = "   ".into();
+        assert!(cfg.sanitize().is_ok());
+        assert_eq!(cfg.remote_addr, "");
     }
 }

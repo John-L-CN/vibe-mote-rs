@@ -4,12 +4,14 @@ use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 static LOG: OnceLock<Mutex<LogState>> = OnceLock::new();
 static RECENT: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+static LOG_SEQ: AtomicU64 = AtomicU64::new(0);
 const RECENT_CAP: usize = 300;
 
 struct LogState {
@@ -46,12 +48,34 @@ pub fn init(path: PathBuf) {
     RECENT.get_or_init(|| Mutex::new(VecDeque::with_capacity(RECENT_CAP)));
 }
 
+/// 当前日志递增版本号（每次写入日志自增）。
+pub fn log_seq() -> u64 {
+    LOG_SEQ.load(Ordering::Acquire)
+}
+
 /// 最近 N 条日志（已带 `[HH:MM:SS]` 时间戳），供网页控制台轮询。
+#[allow(dead_code)]
 pub fn recent_logs() -> Vec<String> {
     RECENT
         .get()
         .and_then(|m| m.lock().ok().map(|g| g.iter().cloned().collect()))
         .unwrap_or_default()
+}
+
+/// 若客户端持有的版本号与当前一致，返回 `(cur, None)` 跳过序列化；
+/// 否则返回 `(cur, Some(logs))`。
+pub fn recent_logs_since(client_seq: Option<u64>) -> (u64, Option<Vec<String>>) {
+    let cur = log_seq();
+    if client_seq == Some(cur) {
+        return (cur, None);
+    }
+    if let Some(m) = RECENT.get() {
+        if let Ok(g) = m.lock() {
+            let seq = LOG_SEQ.load(Ordering::Acquire);
+            return (seq, Some(g.iter().cloned().collect()));
+        }
+    }
+    (cur, Some(Vec::new()))
 }
 
 pub fn info(msg: &str) {
@@ -63,7 +87,10 @@ pub fn info(msg: &str) {
                 g.pop_front();
             }
             g.push_back(line.clone());
+            LOG_SEQ.fetch_add(1, Ordering::Release);
         }
+    } else {
+        LOG_SEQ.fetch_add(1, Ordering::Release);
     }
     if let Some(m) = LOG.get() {
         if let Ok(mut g) = m.lock() {

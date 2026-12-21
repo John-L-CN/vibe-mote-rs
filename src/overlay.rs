@@ -14,36 +14,40 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, TRUE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
-    BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BI_RGB, DIB_RGB_COLORS, HDC, HGDIOBJ, AC_SRC_ALPHA,
-    AC_SRC_OVER,
+    CreateBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+    SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    DIB_RGB_COLORS, HDC, HGDIOBJ,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow,
-    CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, MF_SEPARATOR, MF_STRING,
-    MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
-    TPM_RIGHTBUTTON, ULW_ALPHA, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
-    WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetSystemMetrics, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW,
+    CS_VREDRAW, HICON, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDI_APPLICATION, MF_SEPARATOR,
+    MF_STRING, MSG, SM_CXSMICON, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
+    SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON,
+    ULW_ALPHA, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
+    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-    SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WNDPROC,
 };
 
 const WM_APP_SHOW: u32 = WM_APP + 1;
 const WM_APP_HIDE: u32 = WM_APP + 2;
 const WM_APP_QUIT: u32 = WM_APP + 3;
+const WM_APP_STATE: u32 = WM_APP + 4;
+const WM_APP_TRAY: u32 = WM_APP + 5;
 const TRAY_MSG: u32 = WM_APP + 10;
 const TIMER_ANIM: usize = 1;
 const TRAY_ID: u32 = 1;
@@ -54,7 +58,7 @@ const STATE_POLISHING: u8 = 2;
 const STATE_ERROR: u8 = 3;
 
 /// 托盘菜单 / 网页控制台通知给主协调线程的事件。
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum UiEvent {
     Quit,
     TogglePolish,
@@ -63,8 +67,62 @@ pub enum UiEvent {
     OpenConsole,
     /// 强制结束当前聆听 / 润色（托盘的「强制结束」与网页控制台按钮）
     CancelSession,
-    /// 网页控制台提交的新配置；由主线程校验、应用并写回 config.json
-    UpdateConfig(crate::config::Config),
+    /// 网页控制台提交的新配置；由主线程校验、持久化并热应用，通过 reply 返回真实结果。
+    UpdateConfig {
+        cfg: crate::config::Config,
+        reply: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayStatus {
+    Disconnected,
+    Ready,
+    Listening,
+    Polishing,
+    Error,
+}
+
+impl TrayStatus {
+    fn idx(self) -> usize {
+        match self {
+            TrayStatus::Disconnected => 0,
+            TrayStatus::Ready => 1,
+            TrayStatus::Listening => 2,
+            TrayStatus::Polishing => 3,
+            TrayStatus::Error => 4,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => TrayStatus::Ready,
+            2 => TrayStatus::Listening,
+            3 => TrayStatus::Polishing,
+            4 => TrayStatus::Error,
+            _ => TrayStatus::Disconnected,
+        }
+    }
+
+    fn color(self) -> [f32; 3] {
+        match self {
+            TrayStatus::Disconnected => [0.46, 0.50, 0.57],
+            TrayStatus::Ready => [0.18, 0.72, 0.44],
+            TrayStatus::Listening => [0.25, 0.56, 1.00],
+            TrayStatus::Polishing => [0.96, 0.62, 0.16],
+            TrayStatus::Error => [0.90, 0.25, 0.25],
+        }
+    }
+
+    fn tip(self) -> &'static str {
+        match self {
+            TrayStatus::Disconnected => "VibeMote · 未连接（右键菜单）",
+            TrayStatus::Ready => "VibeMote · 已连接（右键菜单）",
+            TrayStatus::Listening => "VibeMote · 聆听中",
+            TrayStatus::Polishing => "VibeMote · 润色中",
+            TrayStatus::Error => "VibeMote · 出错（点击打开控制台）",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,12 +152,20 @@ fn now_ms() -> u64 {
 struct Shared {
     hwnd: AtomicIsize,
     state: AtomicU8,
+    tray_status: AtomicU8,
     level_bits: AtomicU32,
     anim_start_ms: AtomicU64,
 }
 
+pub type UiEmitter = Arc<dyn Fn(UiEvent) + Send + Sync>;
+
 static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
-static UI_TX: OnceLock<Mutex<mpsc::Sender<UiEvent>>> = OnceLock::new();
+static UI_CB: OnceLock<UiEmitter> = OnceLock::new();
+
+struct TrayIcons {
+    icons: [isize; 5],
+}
+static TRAY_ICONS: OnceLock<TrayIcons> = OnceLock::new();
 
 struct CanvasCache {
     /// 静态底图（胶囊外框 + 深色底 + 麦克风图标），仅在 state 切换时重绘
@@ -130,22 +196,33 @@ pub struct Overlay {
 
 impl Overlay {
     pub fn spawn() -> (Overlay, mpsc::Receiver<UiEvent>) {
+        let (tx, rx) = mpsc::channel::<UiEvent>();
+        let ov = Self::spawn_with(move |ev| {
+            let _ = tx.send(ev);
+        });
+        (ov, rx)
+    }
+
+    pub fn spawn_with<F>(on_ui: F) -> Overlay
+    where
+        F: Fn(UiEvent) + Send + Sync + 'static,
+    {
         let shared = Arc::new(Shared {
             hwnd: AtomicIsize::new(0),
             state: AtomicU8::new(STATE_HIDDEN),
+            tray_status: AtomicU8::new(TrayStatus::Disconnected.idx() as u8),
             level_bits: AtomicU32::new(0f32.to_bits()),
             anim_start_ms: AtomicU64::new(0),
         });
         let _ = SHARED.set(Arc::clone(&shared));
-        let (tx, rx) = mpsc::channel::<UiEvent>();
-        let _ = UI_TX.set(Mutex::new(tx));
+        let _ = UI_CB.set(Arc::new(on_ui));
         let (ready_tx, ready_rx) = mpsc::channel::<isize>();
         let sh = Arc::clone(&shared);
         let _ = std::thread::Builder::new()
             .name("overlay".into())
             .spawn(move || unsafe { overlay_thread(sh, ready_tx) });
         let _ = ready_rx.recv_timeout(Duration::from_secs(5));
-        (Overlay { shared }, rx)
+        Overlay { shared }
     }
 
     fn hwnd(&self) -> isize {
@@ -174,8 +251,16 @@ impl Overlay {
 
     pub fn set_state(&self, state: OverlayState) {
         let code = state.code();
-        if self.shared.state.load(Ordering::Relaxed) != code {
-            self.shared.state.store(code, Ordering::SeqCst);
+        if self.shared.state.swap(code, Ordering::SeqCst) != code {
+            self.shared.anim_start_ms.store(now_ms(), Ordering::SeqCst);
+            self.post(WM_APP_STATE);
+        }
+    }
+
+    pub fn set_tray_status(&self, status: TrayStatus) {
+        let code = status.idx() as u8;
+        if self.shared.tray_status.swap(code, Ordering::SeqCst) != code {
+            self.post(WM_APP_TRAY);
         }
     }
 
@@ -198,17 +283,15 @@ impl Overlay {
         self.hwnd()
     }
 
-    /// 给网页控制台用的主线程事件发送端（Overlay::spawn 之后可用）。
-    pub fn ui_sender() -> Option<mpsc::Sender<UiEvent>> {
-        UI_TX.get().and_then(|m| m.lock().ok().map(|g| g.clone()))
+    /// 给网页控制台用的主线程事件发送回调（Overlay::spawn / spawn_with 之后可用）。
+    pub fn ui_emitter() -> Option<UiEmitter> {
+        UI_CB.get().cloned()
     }
 }
 
 fn send_ui(ev: UiEvent) {
-    if let Some(tx) = UI_TX.get() {
-        if let Ok(g) = tx.lock() {
-            let _ = g.send(ev);
-        }
+    if let Some(cb) = UI_CB.get() {
+        cb(ev);
     }
 }
 
@@ -311,7 +394,27 @@ unsafe fn overlay_thread(shared: Arc<Shared>, ready_tx: mpsc::Sender<isize>) {
         }),
     });
 
-    add_tray(hwnd, hicon);
+    let icon_sz = GetSystemMetrics(SM_CXSMICON).clamp(16, 64).max(32);
+    let tray_statuses = [
+        TrayStatus::Disconnected,
+        TrayStatus::Ready,
+        TrayStatus::Listening,
+        TrayStatus::Polishing,
+        TrayStatus::Error,
+    ];
+    let mut created_icons = [0isize; 5];
+    for (i, st) in tray_statuses.iter().enumerate() {
+        if let Some(ic) = create_tray_icon(screen_dc, icon_sz, st.color()) {
+            created_icons[i] = ic.0 as isize;
+        }
+    }
+    let _ = TRAY_ICONS.set(TrayIcons {
+        icons: created_icons,
+    });
+
+    let init_status = TrayStatus::from_u8(shared.tray_status.load(Ordering::Relaxed));
+    let init_icon = tray_hicon(init_status).unwrap_or(hicon);
+    add_tray(hwnd, init_icon, init_status.tip());
     let _ = SetWindowPos(
         hwnd,
         Some(HWND_TOPMOST),
@@ -330,12 +433,100 @@ unsafe fn overlay_thread(shared: Arc<Shared>, ready_tx: mpsc::Sender<isize>) {
     }
 
     remove_tray(hwnd);
+    for raw in created_icons {
+        if raw != 0 {
+            let _ = DestroyIcon(HICON(raw as *mut c_void));
+        }
+    }
     let _ = DeleteObject(HGDIOBJ(hbitmap.0));
     let _ = DeleteDC(mem_dc);
     ReleaseDC(None, screen_dc);
 }
 
-unsafe fn add_tray(hwnd: HWND, icon: windows::Win32::UI::WindowsAndMessaging::HICON) {
+fn tray_hicon(status: TrayStatus) -> Option<HICON> {
+    let raw = TRAY_ICONS.get()?.icons[status.idx()];
+    if raw == 0 {
+        None
+    } else {
+        Some(HICON(raw as *mut c_void))
+    }
+}
+
+/// 软件绘制圆形底 + 简约麦克风轮廓 32bpp BGRA 托盘图标。
+unsafe fn create_tray_icon(screen_dc: HDC, size: i32, color: [f32; 3]) -> Option<HICON> {
+    let w = size as usize;
+    let h = size as usize;
+    let mut px = vec![[0.0f32; 4]; w * h];
+    let s = size as f32 / 32.0;
+
+    // 圆形状态底盘
+    fill_rounded_rect(
+        &mut px,
+        w,
+        h,
+        1.5 * s,
+        1.5 * s,
+        29.0 * s,
+        29.0 * s,
+        14.5 * s,
+        [color[0], color[1], color[2], 1.0],
+    );
+    // 简约白色麦克风
+    let cx = 16.0 * s;
+    let cy = 16.0 * s;
+    let white = [0.98, 0.99, 1.0, 0.98];
+    fill_rounded_rect(&mut px, w, h, cx - 3.6 * s, cy - 9.5 * s, 7.2 * s, 12.2 * s, 3.6 * s, white);
+    fill_mic_arc(&mut px, w, h, cx, cy - 1.5 * s, 6.4 * s, 1.7 * s, white);
+    fill_rounded_rect(&mut px, w, h, cx - 0.9 * s, cy + 4.8 * s, 1.8 * s, 3.8 * s, 0.9 * s, white);
+    fill_rounded_rect(&mut px, w, h, cx - 4.2 * s, cy + 8.0 * s, 8.4 * s, 1.8 * s, 0.9 * s, white);
+
+    let mut bmi: BITMAPINFO = std::mem::zeroed();
+    bmi.bmiHeader = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: size,
+        biHeight: -size,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        ..Default::default()
+    };
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    let hbm_color = CreateDIBSection(Some(screen_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+    let ptr = bits as *mut u32;
+    for (i, p) in px.iter().enumerate() {
+        let a = (p[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        let r = (p[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        let g = (p[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        let b = (p[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        *ptr.add(i) = (a << 24) | (r << 16) | (g << 8) | b;
+    }
+    let mask_stride = ((size as usize + 15) / 16) * 2;
+    let mask_bytes = vec![0u8; mask_stride * size as usize];
+    let hbm_mask = CreateBitmap(size, size, 1, 1, Some(mask_bytes.as_ptr() as *const c_void));
+    let ii = ICONINFO {
+        fIcon: TRUE,
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: hbm_mask,
+        hbmColor: hbm_color,
+    };
+    let icon = CreateIconIndirect(&ii).ok();
+    let _ = DeleteObject(HGDIOBJ(hbm_color.0));
+    let _ = DeleteObject(HGDIOBJ(hbm_mask.0));
+    icon
+}
+
+unsafe fn fill_tray_tip(nid: &mut NOTIFYICONDATAW, tip_str: &str) {
+    nid.szTip.fill(0);
+    let tip: Vec<u16> = tip_str
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let n = tip.len().min(nid.szTip.len());
+    nid.szTip[..n].copy_from_slice(&tip[..n]);
+}
+
+unsafe fn add_tray(hwnd: HWND, icon: HICON, tip_str: &str) {
     let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
@@ -343,13 +534,26 @@ unsafe fn add_tray(hwnd: HWND, icon: windows::Win32::UI::WindowsAndMessaging::HI
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = TRAY_MSG;
     nid.hIcon = icon;
-    let tip: Vec<u16> = "VibeMote · 豆包语音（右键菜单）"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let n = tip.len().min(nid.szTip.len());
-    nid.szTip[..n].copy_from_slice(&tip[..n]);
+    fill_tray_tip(&mut nid, tip_str);
     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+}
+
+unsafe fn update_tray(hwnd: HWND) {
+    let Some(shared) = SHARED.get() else {
+        return;
+    };
+    let status = TrayStatus::from_u8(shared.tray_status.load(Ordering::Relaxed));
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_ID;
+    nid.uFlags = NIF_TIP;
+    if let Some(ic) = tray_hicon(status) {
+        nid.uFlags |= NIF_ICON;
+        nid.hIcon = ic;
+    }
+    fill_tray_tip(&mut nid, status.tip());
+    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
 unsafe fn remove_tray(hwnd: HWND) {
@@ -406,6 +610,25 @@ unsafe extern "system" fn wndproc(
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
             render_frame(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_STATE => {
+            if IsWindowVisible(hwnd).as_bool() {
+                let st = SHARED
+                    .get()
+                    .map(|s| s.state.load(Ordering::Relaxed))
+                    .unwrap_or(STATE_HIDDEN);
+                if st == STATE_ERROR || st == STATE_HIDDEN {
+                    let _ = KillTimer(Some(hwnd), TIMER_ANIM);
+                } else {
+                    let _ = SetTimer(Some(hwnd), TIMER_ANIM, 33, None);
+                }
+                render_frame(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_APP_TRAY => {
+            update_tray(hwnd);
             LRESULT(0)
         }
         WM_APP_HIDE => {
@@ -543,6 +766,9 @@ unsafe fn render_frame(hwnd: HWND) {
         ULW_ALPHA,
     ) {
         eprintln!("[overlay] UpdateLayeredWindow 失败：{e}");
+    }
+    if state == STATE_ERROR {
+        let _ = KillTimer(Some(hwnd), TIMER_ANIM);
     }
 }
 
