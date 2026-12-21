@@ -101,6 +101,14 @@ struct Shared {
 static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
 static UI_TX: OnceLock<Mutex<mpsc::Sender<UiEvent>>> = OnceLock::new();
 
+struct CanvasCache {
+    /// 静态底图（胶囊外框 + 深色底 + 麦克风图标），仅在 state 切换时重绘
+    base_state: u8,
+    base: Vec<[f32; 4]>,
+    frame: Vec<[f32; 4]>,
+    pos: (i32, i32),
+}
+
 struct RenderRes {
     screen_dc: HDC,
     mem_dc: HDC,
@@ -108,7 +116,7 @@ struct RenderRes {
     w: i32,
     h: i32,
     scale: f32,
-    canvas: Mutex<Vec<[f32; 4]>>,
+    cache: Mutex<CanvasCache>,
 }
 unsafe impl Send for RenderRes {}
 unsafe impl Sync for RenderRes {}
@@ -287,6 +295,7 @@ unsafe fn overlay_thread(shared: Arc<Shared>, ready_tx: mpsc::Sender<isize>) {
     };
     SelectObject(mem_dc, HGDIOBJ(hbitmap.0));
 
+    let init_pos = overlay_pos(w, h, scale);
     let _ = RENDER.set(RenderRes {
         screen_dc,
         mem_dc,
@@ -294,7 +303,12 @@ unsafe fn overlay_thread(shared: Arc<Shared>, ready_tx: mpsc::Sender<isize>) {
         w,
         h,
         scale,
-        canvas: Mutex::new(vec![[0.0; 4]; (w * h) as usize]),
+        cache: Mutex::new(CanvasCache {
+            base_state: u8::MAX,
+            base: vec![[0.0; 4]; (w * h) as usize],
+            frame: vec![[0.0; 4]; (w * h) as usize],
+            pos: init_pos,
+        }),
     });
 
     add_tray(hwnd, hicon);
@@ -382,6 +396,11 @@ unsafe extern "system" fn wndproc(
 ) -> LRESULT {
     match msg {
         WM_APP_SHOW => {
+            if let Some(res) = RENDER.get() {
+                if let Ok(mut c) = res.cache.lock() {
+                    c.pos = overlay_pos(res.w, res.h, res.scale);
+                }
+            }
             let _ = SetTimer(Some(hwnd), TIMER_ANIM, 33, None);
             if !IsWindowVisible(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -409,7 +428,7 @@ unsafe extern "system" fn wndproc(
             if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
                 show_menu(hwnd);
             } else if ev == WM_LBUTTONUP {
-                send_ui(UiEvent::OpenLog);
+                send_ui(UiEvent::OpenConsole);
             }
             LRESULT(0)
         }
@@ -474,24 +493,32 @@ unsafe fn render_frame(hwnd: HWND) {
     let anim0 = shared.anim_start_ms.load(Ordering::Relaxed);
     let elapsed = now_ms().saturating_sub(anim0) as f32;
 
-    let mut canvas = match res.canvas.lock() {
+    let mut cache = match res.cache.lock() {
         Ok(c) => c,
         Err(_) => return,
     };
-    draw_overlay(&mut canvas, res.w as usize, res.h as usize, res.scale, state, level, elapsed);
+    let (w, h, s) = (res.w as usize, res.h as usize, res.scale);
+    if cache.base_state != state {
+        draw_overlay_base(&mut cache.base, w, h, s, state);
+        cache.base_state = state;
+    }
+    let CanvasCache {
+        base, frame, pos, ..
+    } = &mut *cache;
+    frame.copy_from_slice(base);
+    draw_overlay_bars(frame, w, h, s, state, level, elapsed);
 
     // 预乘 RGBA -> 预乘 BGRA (u32, little endian: B,G,R,A)
     let ptr = res.bits as *mut u32;
-    for (i, p) in canvas.iter().enumerate() {
+    for (i, p) in frame.iter().enumerate() {
         let a = (p[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
         let r = (p[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
         let g = (p[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
         let b = (p[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
         *ptr.add(i) = (a << 24) | (r << 16) | (g << 8) | b;
     }
-    drop(canvas);
-
-    let (x, y) = overlay_pos(res.w, res.h, res.scale);
+    let (x, y) = *pos;
+    drop(cache);
     let pt_dst = POINT { x, y };
     let size = SIZE {
         cx: res.w,
@@ -612,23 +639,19 @@ fn fill_mic_arc(
     }
 }
 
-fn draw_overlay(
-    px: &mut [[f32; 4]],
-    w: usize,
-    h: usize,
-    s: f32,
-    state: u8,
-    level: f32,
-    elapsed_ms: f32,
-) {
-    for p in px.iter_mut() {
-        *p = [0.0, 0.0, 0.0, 0.0];
-    }
-    let accent = match state {
+fn accent_color(state: u8) -> [f32; 3] {
+    match state {
         STATE_POLISHING => [1.0, 0.68, 0.20],
         STATE_ERROR => [0.94, 0.27, 0.27],
         _ => [0.30, 0.56, 1.0],
-    };
+    }
+}
+
+fn draw_overlay_base(px: &mut [[f32; 4]], w: usize, h: usize, s: f32, state: u8) {
+    for p in px.iter_mut() {
+        *p = [0.0, 0.0, 0.0, 0.0];
+    }
+    let accent = accent_color(state);
     let bg = [0.070, 0.078, 0.110];
     let wf = w as f32;
     let hf = h as f32;
@@ -669,6 +692,19 @@ fn draw_overlay(
     fill_mic_arc(px, w, h, cx, cy - 4.0 * s, 9.2 * s, 2.0 * s, white);
     fill_rounded_rect(px, w, h, cx - 1.1 * s, cy + 4.5 * s, 2.2 * s, 6.5 * s, 1.1 * s, white);
     fill_rounded_rect(px, w, h, cx - 6.0 * s, cy + 10.0 * s, 12.0 * s, 2.1 * s, 1.05 * s, white);
+}
+
+fn draw_overlay_bars(
+    px: &mut [[f32; 4]],
+    w: usize,
+    h: usize,
+    s: f32,
+    state: u8,
+    level: f32,
+    elapsed_ms: f32,
+) {
+    let accent = accent_color(state);
+    let cy = h as f32 / 2.0;
 
     // 右侧 5 根波形条（Listening 随麦克风电平跳动 / Polishing 呼吸 / Error 静默）
     let t = elapsed_ms / 1000.0;

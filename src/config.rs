@@ -128,7 +128,10 @@ impl Config {
         let body = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         fs::write(&tmp, body + "\n").map_err(|e| e.to_string())?;
-        fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+        if let Err(e) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
         Ok(())
     }
 }

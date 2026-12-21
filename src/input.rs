@@ -13,6 +13,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_BACK,
 };
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+fn foreground_hwnd() -> Option<isize> {
+    let h = unsafe { GetForegroundWindow() };
+    let v = h.0 as isize;
+    if v == 0 {
+        None
+    } else {
+        Some(v)
+    }
+}
 
 fn kb_input(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
@@ -37,10 +48,10 @@ fn send(items: &[INPUT]) -> bool {
     sent as usize == items.len()
 }
 
-/// 发送一段 UTF-16 code unit 序列（每批 32 个 code unit，一批一次 SendInput）。
+/// 发送一段 UTF-16 code unit 序列（每批 16 个 code unit，降低 Electron/浏览器丢键概率）。
 pub fn send_unicode_units(units: &[u16]) -> bool {
     let mut ok = true;
-    for chunk in units.chunks(32) {
+    for chunk in units.chunks(16) {
         let mut items = Vec::with_capacity(chunk.len() * 2);
         for &u in chunk {
             items.push(kb_input(VIRTUAL_KEY(0), u, KEYEVENTF_UNICODE));
@@ -51,7 +62,7 @@ pub fn send_unicode_units(units: &[u16]) -> bool {
             ));
         }
         ok &= send(&items);
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(2));
     }
     ok
 }
@@ -62,7 +73,7 @@ pub fn type_text(text: &str) -> bool {
     send_unicode_units(&units)
 }
 
-/// 连按 n 次 Backspace。
+/// 连按 n 次 Backspace（每批最多 8 个，避免 Electron / 浏览器队列吞掉退格键）。
 pub fn backspace(n: usize) -> bool {
     if n == 0 {
         return true;
@@ -70,7 +81,7 @@ pub fn backspace(n: usize) -> bool {
     let mut ok = true;
     let mut left = n;
     while left > 0 {
-        let batch = left.min(32);
+        let batch = left.min(8);
         let mut items = Vec::with_capacity(batch * 2);
         for _ in 0..batch {
             items.push(kb_input(VK_BACK, 0, KEYBD_EVENT_FLAGS(0)));
@@ -78,7 +89,7 @@ pub fn backspace(n: usize) -> bool {
         }
         ok &= send(&items);
         left -= batch;
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(4));
     }
     ok
 }
@@ -105,14 +116,21 @@ pub fn compute_diff(prev: &str, next: &str) -> (usize, String) {
 }
 
 /// 记录"当前已打进目标输入框的文本"，每次用最小 diff 替换成新文本。
+/// 同时记录初始前景窗口句柄：若用户中途切走了焦点，不再发送 Backspace，防止误删其他窗口内容。
 #[derive(Default)]
 pub struct StreamingTyper {
     typed: String,
+    target_hwnd: Option<isize>,
+    focus_lost: bool,
 }
 
 impl StreamingTyper {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            typed: String::new(),
+            target_hwnd: foreground_hwnd(),
+            focus_lost: false,
+        }
     }
 
     pub fn typed(&self) -> &str {
@@ -123,16 +141,32 @@ impl StreamingTyper {
         self.typed.is_empty()
     }
 
-    /// 把输入框里当前文本改成 `next`。返回 false 表示 SendInput 有失败（但状态仍按 next 记）。
+    pub fn focus_lost(&self) -> bool {
+        self.focus_lost
+    }
+
+    /// 把输入框里当前文本改成 `next`。返回 false 表示 SendInput 有失败或焦点已切换。
     pub fn replace_all(&mut self, next: &str) -> bool {
         if self.typed == next {
             return true;
         }
+        let cur_hwnd = foreground_hwnd();
+        if !self.typed.is_empty() {
+            if let (Some(orig), Some(cur)) = (self.target_hwnd, cur_hwnd) {
+                if orig != cur {
+                    self.focus_lost = true;
+                    return false;
+                }
+            }
+        } else if cur_hwnd.is_some() {
+            self.target_hwnd = cur_hwnd;
+        }
+
         let (del, ins) = compute_diff(&self.typed, next);
         let mut ok = true;
         if del > 0 {
             ok &= backspace(del);
-            std::thread::sleep(Duration::from_millis(12));
+            std::thread::sleep(Duration::from_millis(16));
         }
         if !ins.is_empty() {
             ok &= type_text(&ins);

@@ -45,6 +45,10 @@ const RELEASE_TAIL_GRACE: Duration = Duration::from_millis(180);
 const NO_AUDIO_RELEASE: Duration = Duration::from_millis(3000);
 /// 排队等上一段收尾时最多缓存多少帧音频（20ms/帧，约 60 秒）
 const MAX_PENDING_AUDIO_CHUNKS: usize = 3000;
+/// 按住期间服务端连续返回空白结果时，最多自动续接的次数（防止极端情况无限空转）
+const MAX_EMPTY_RESTARTS: u32 = 6;
+/// 松开宽限期内忽略极短时间内的回弹 0x04 抖动
+const PRESS_BOUNCE_GUARD: Duration = Duration::from_millis(80);
 
 /// 上一段还在收尾（识别/润色）时新按下的语音键：先把这段的音频缓存下来，
 /// 等上一段最终文字上屏后再开新会话，避免把上一段的尾巴直接取消掉。
@@ -202,7 +206,7 @@ fn stream_opts(cfg: &Config) -> StreamOptions {
         space_cn_en_nb: cfg.space_cn_en_nb,
         space_newline: cfg.space_newline,
         app_name: cfg.app_name.clone(),
-        timeout: Duration::from_secs(60),
+        timeout: Duration::from_secs(130),
         connect_timeout: Duration::from_secs(12),
     }
 }
@@ -249,12 +253,17 @@ fn finish_session(
     current: &Option<Arc<StreamSession>>,
     cfg: &Config,
     overlay: &Overlay,
+    flush_pipeline: bool,
 ) {
     *active = false;
     match current {
         Some(sess) => {
-            if let Some(chunk) = pipeline.flush_partial() {
-                sess.feed(&chunk);
+            if flush_pipeline {
+                if let Some(chunk) = pipeline.flush_partial() {
+                    sess.feed(&chunk);
+                }
+                // 本段音频已结束：立刻重置 ADPCM/DC/HP/AGC，确保下一段开头干净不失真
+                pipeline.reset();
             }
             sess.finish();
             if cfg.overlay {
@@ -262,6 +271,9 @@ fn finish_session(
             }
         }
         None => {
+            if flush_pipeline {
+                pipeline.reset();
+            }
             // 没有会话也要把标志收掉，避免残留的胶囊永远挂在屏幕上
             if cfg.overlay {
                 overlay.hide();
@@ -287,6 +299,14 @@ fn handle_done(
     } = result;
     if let Some(err) = error {
         logging::info(&format!("语音：识别失败 —— {err}"));
+        if !typer.is_empty() {
+            let cleared = typer.clear();
+            if typer.focus_lost() {
+                logging::info("语音：⚠ 检测到焦点已切换窗口，未清理残留中间文字以防误删");
+            } else if cleared {
+                logging::info("语音：已清理失败会话残留的中间文字");
+            }
+        }
         if cfg.overlay {
             overlay.show(OverlayState::Error);
         }
@@ -316,7 +336,9 @@ fn handle_done(
     } else {
         if final_text != typer.typed() {
             let ok = typer.replace_all(&final_text);
-            if !ok {
+            if typer.focus_lost() {
+                logging::info("语音：⚠ 检测到焦点已切换窗口，已跳过退格替换以防误删");
+            } else if !ok {
                 logging::info("语音：⚠ 文本注入时 SendInput 未全部成功（目标窗口可能有输入限制）");
             }
         }
@@ -411,8 +433,8 @@ fn run_daemon(silent: bool) {
             });
     }
 
-    let (remote_tx, remote_rx) = mpsc::channel();
-    let remote_handle = remote::spawn_remote(cfg.remote_addr.clone(), remote_tx);
+    let (remote_tx, mut remote_rx) = mpsc::channel();
+    let mut remote_handle = remote::spawn_remote(cfg.remote_addr.clone(), remote_tx);
     let (asr_tx, asr_rx) = mpsc::channel::<AsrEvent>();
 
     let mut pipeline = AudioPipeline::new(cfg.gain, cfg.agc);
@@ -428,6 +450,7 @@ fn run_daemon(silent: bool) {
     let mut finish_started_at: Option<Instant> = None;
     let mut release_at: Option<Instant> = None;
     let mut last_audio_at: Option<Instant> = None;
+    let mut empty_restarts: u32 = 0;
     let mut pending: Option<PendingPress> = None;
     let mut remote_dead = false;
     let mut running = true;
@@ -466,10 +489,13 @@ fn run_daemon(silent: bool) {
                     if let Some(old) = current.take() {
                         old.cancel();
                     }
+                    pipeline.reset();
+                    pre_roll.clear();
                     current_gen = current_gen.wrapping_add(1);
                     pending = None;
                     release_at = None;
                     last_audio_at = None;
+                    empty_restarts = 0;
                     error_hide_at = None;
                     listen_started_at = None;
                     finish_started_at = None;
@@ -517,7 +543,20 @@ fn run_daemon(silent: bool) {
                             overlay.hide();
                         }
                         if remote_changed {
-                            logging::info("遥控器蓝牙地址已更改：重启 VibeMote 后生效");
+                            logging::info("遥控器蓝牙地址已更改：正在热重连新遥控器…");
+                            remote_handle.stop();
+                            connected = false;
+                            last_remote_msg.clear();
+                            let (new_tx, new_rx) = mpsc::channel();
+                            remote_rx = new_rx;
+                            remote_handle = remote::spawn_remote(cfg.remote_addr.clone(), new_tx);
+                            remote_dead = false;
+                            if let Some(c) = &console {
+                                c.update(|s| {
+                                    s.connected = false;
+                                    s.remote_msg = "正在连接新遥控器…".into();
+                                });
+                            }
                         }
                         if let Some(c) = &console {
                             c.update(|s| s.config = cfg.clone());
@@ -542,7 +581,11 @@ fn run_daemon(silent: bool) {
                         if changed {
                             let ok = typer.replace_all(&text);
                             logging::info(&format!("语音：中间 → {text}"));
-                            if !ok {
+                            if typer.focus_lost() {
+                                logging::info(
+                                    "语音：⚠ 检测到焦点已切换窗口，已停止流式退格替换",
+                                );
+                            } else if !ok {
                                 logging::info(
                                     "语音：⚠ 中间结果注入时 SendInput 未全部成功",
                                 );
@@ -561,26 +604,31 @@ fn run_daemon(silent: bool) {
                     if gen != current_gen {
                         continue;
                     }
-                    // 豆包服务端在一句话/一段静音结束时会自己结束会话。如果此时遥控器
-                    // 还按着（没收到 0x00）：有文字就把这段定稿并自动续接下一段；空白
-                    // 结果视作松开/没说话，直接收起悬浮标志，不再报红。
+                    // 豆包服务端在一句话或开头短暂静音结束时会自己发 SessionFinished。
+                    // 如果此时遥控器还按着（未收到 0x00）：
+                    //   - 有文字：先把这段定稿，再自动续接下一段；
+                    //   - 无文字且音频流仍活跃：不要熄灭悬浮窗，直接静默续接新会话
+                    //     （防止刚按下还没开口就被服务端 VAD 1 秒秒断）。
                     let still_held = active && release_at.is_none();
                     let had_text = result.error.is_none()
                         && !result.final_text.trim().is_empty();
+                    let audio_fresh = last_audio_at
+                        .map(|t| t.elapsed() < Duration::from_millis(1500))
+                        .unwrap_or(false);
+                    let silent_restart = still_held
+                        && result.error.is_none()
+                        && !had_text
+                        && audio_fresh
+                        && empty_restarts < MAX_EMPTY_RESTARTS;
+
                     current = None;
                     active = false;
                     release_at = None;
                     listen_started_at = None;
                     finish_started_at = None;
-                    handle_done(
-                        result,
-                        &mut typer,
-                        &cfg,
-                        &overlay,
-                        &mut error_hide_at,
-                        console.as_ref(),
-                    );
-                    if still_held && had_text {
+
+                    if silent_restart {
+                        empty_restarts += 1;
                         error_hide_at = None;
                         current_gen = current_gen.wrapping_add(1);
                         let new_gen = current_gen;
@@ -590,19 +638,49 @@ fn run_daemon(silent: bool) {
                         current = Some(sess);
                         active = true;
                         listen_started_at = Some(Instant::now());
-                        last_audio_at = Some(Instant::now());
                         if cfg.overlay {
                             overlay.show(OverlayState::Listening);
                             overlay.set_level(pipeline.level());
                         }
-                        if let Some(c) = &console {
-                            c.update(|s| {
-                                s.phase = "listening".into();
-                                s.partial.clear();
-                                s.last_error = None;
-                            });
+                        logging::info(&format!(
+                            "语音：服务端静默提前结束，仍按住语音键 —— 自动继续聆听（第 {empty_restarts} 次续接）"
+                        ));
+                    } else {
+                        handle_done(
+                            result,
+                            &mut typer,
+                            &cfg,
+                            &overlay,
+                            &mut error_hide_at,
+                            console.as_ref(),
+                        );
+                        if still_held && had_text {
+                            empty_restarts = 0;
+                            error_hide_at = None;
+                            current_gen = current_gen.wrapping_add(1);
+                            let new_gen = current_gen;
+                            typer = StreamingTyper::new();
+                            let chunks: Vec<Vec<u8>> = pre_roll.drain(..).collect();
+                            let sess = launch_session(&client, &cfg, &asr_tx, new_gen, chunks);
+                            current = Some(sess);
+                            active = true;
+                            listen_started_at = Some(Instant::now());
+                            last_audio_at = Some(Instant::now());
+                            if cfg.overlay {
+                                overlay.show(OverlayState::Listening);
+                                overlay.set_level(pipeline.level());
+                            }
+                            if let Some(c) = &console {
+                                c.update(|s| {
+                                    s.phase = "listening".into();
+                                    s.partial.clear();
+                                    s.last_error = None;
+                                });
+                            }
+                            logging::info("语音：服务端已结束本段，仍按住语音键 —— 自动继续聆听");
+                        } else {
+                            empty_restarts = 0;
                         }
-                        logging::info("语音：服务端已结束本段，仍按住语音键 —— 自动继续聆听");
                     }
                 }
             }
@@ -618,7 +696,7 @@ fn run_daemon(silent: bool) {
                 "语音：⏱ 聆听超过 {} 秒仍未收到松开事件 —— 自动结束",
                 MAX_LISTEN.as_secs()
             ));
-            finish_session(&mut active, &mut pipeline, &current, &cfg, &overlay);
+            finish_session(&mut active, &mut pipeline, &current, &cfg, &overlay, true);
             release_at = None;
             listen_started_at = None;
             finish_started_at = Some(Instant::now());
@@ -638,6 +716,7 @@ fn run_daemon(silent: bool) {
                     if let Some(old) = current.take() {
                         old.cancel();
                     }
+                    pipeline.reset();
                     current_gen = current_gen.wrapping_add(1);
                     release_at = None;
                     finish_started_at = None;
@@ -681,7 +760,7 @@ fn run_daemon(silent: bool) {
                 .map(|t| t.elapsed() >= RELEASE_TAIL_GRACE)
                 .unwrap_or(false)
         {
-            finish_session(&mut active, &mut pipeline, &current, &cfg, &overlay);
+            finish_session(&mut active, &mut pipeline, &current, &cfg, &overlay, true);
             release_at = None;
             listen_started_at = None;
             finish_started_at = Some(Instant::now());
@@ -695,14 +774,16 @@ fn run_daemon(silent: bool) {
             if let Some(p) = pending.take() {
                 error_hide_at = None;
                 release_at = None;
+                empty_restarts = 0;
                 current_gen = current_gen.wrapping_add(1);
                 let gen = current_gen;
                 typer = StreamingTyper::new();
                 let sess = launch_session(&client, &cfg, &asr_tx, gen, p.audio);
                 current = Some(sess);
                 if p.released {
+                    // 排队段在启动前就已松开：只收尾缓存的音频，不要把当前 pipeline 残余串进去
                     active = true;
-                    finish_session(&mut active, &mut pipeline, &current, &cfg, &overlay);
+                    finish_session(&mut active, &mut pipeline, &current, &cfg, &overlay, false);
                     listen_started_at = None;
                     finish_started_at = Some(Instant::now());
                     if let Some(c) = &console {
@@ -784,14 +865,19 @@ fn run_daemon(silent: bool) {
                 }
                 if active {
                     logging::info("语音：连接断开 —— 结束本段并等待已收到的内容");
-                    finish_session(&mut active, &mut pipeline, &current, &cfg, &overlay);
+                    finish_session(&mut active, &mut pipeline, &current, &cfg, &overlay, true);
                     release_at = None;
                     listen_started_at = None;
                     finish_started_at = Some(Instant::now());
                     if let Some(c) = &console {
                         c.update(|s| s.phase = "polishing".into());
                     }
+                } else {
+                    pipeline.reset();
                 }
+                pending = None;
+                pre_roll.clear();
+                empty_restarts = 0;
             }
             Ok(remote::RemoteEvent::Status(bytes)) => {
                 let code = bytes.first().copied().unwrap_or(0xff);
@@ -800,6 +886,7 @@ fn run_daemon(silent: bool) {
                         // 空闲时的新一次按下：立刻开新会话
                         error_hide_at = None;
                         release_at = None;
+                        empty_restarts = 0;
                         current_gen = current_gen.wrapping_add(1);
                         let gen = current_gen;
                         typer = StreamingTyper::new();
@@ -825,6 +912,11 @@ fn run_daemon(silent: bool) {
                     } else if let Some(p) = pending.as_mut() {
                         // 排队中的这一下还按着（或重复按下）
                         p.released = false;
+                    } else if release_at
+                        .map(|t| t.elapsed() < PRESS_BOUNCE_GUARD)
+                        .unwrap_or(false)
+                    {
+                        // 刚松手 80ms 内收到的 0x04 多为微动开关回弹抖动，忽略
                     } else {
                         // 上一段还在聆听/收尾时又按下了：不再取消上一段（那样会丢尾字和
                         // “占用”报错），先把上一段收尾，再把新段音频排队缓存起来。
@@ -832,7 +924,7 @@ fn run_daemon(silent: bool) {
                             logging::info(
                                 "语音：再次收到按下事件（上一段尚未结束）—— 先收尾上一段，再排队新一段",
                             );
-                            finish_session(&mut active, &mut pipeline, &current, &cfg, &overlay);
+                            finish_session(&mut active, &mut pipeline, &current, &cfg, &overlay, true);
                             release_at = None;
                             listen_started_at = None;
                             finish_started_at = Some(Instant::now());

@@ -104,8 +104,9 @@ fn run(addr: String, tx: mpsc::Sender<RemoteEvent>, stop: Arc<AtomicBool>) {
         let mut waited = 0u64;
         let ms = backoff.as_millis() as u64;
         while waited < ms && !stop.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(100).min(backoff));
-            waited += 100;
+            let step = (ms - waited).min(100);
+            thread::sleep(Duration::from_millis(step));
+            waited += step;
         }
         backoff = (backoff * 3 / 2).min(Duration::from_millis(3000));
     }
@@ -136,40 +137,52 @@ fn connect_once(
             .map_err(|e| format!("取蓝牙设备失败：{e}"))?
             .join()
             .map_err(|e| format!("取蓝牙设备失败：{e}"))?;
-        let want_svc = GUID::from_u128(ATVV_SERVICE);
-        // ★ 必须 Uncached：Windows 的 GATT 缓存会返回过期的服务/特征表，后续读写报
-        //   AccessDenied（Python 版用 winrt={"use_cached_services": False} 就是为这个）
-        let svc_res = device
-            .GetGattServicesForUuidWithCacheModeAsync(want_svc, BluetoothCacheMode::Uncached)
-            .map_err(|e| format!("枚举 GATT 服务失败：{e}"))?
-            .join()
-            .map_err(|e| format!("枚举 GATT 服务失败：{e}"))?;
-        let st = svc_res
-            .Status()
-            .map_err(|e| format!("读 GATT 状态失败：{e}"))?;
-        if !status_ok(st) {
-            return Err(format!("GATT 服务发现失败（status={}）", st.0));
-        }
-        let services = svc_res
-            .Services()
-            .map_err(|e| format!("读 GATT 服务表失败：{e}"))?;
-        let mut atvv = None;
-        for i in 0..services
-            .Size()
-            .map_err(|e| format!("读 GATT 服务数量失败：{e}"))?
-        {
-            if let Ok(s) = services.GetAt(i) {
-                if s.Uuid().ok() == Some(want_svc) {
-                    atvv = Some(s);
-                    break;
-                }
+        let res = connect_with_device(&device, tx, stop);
+        let _ = device.Close();
+        res
+    }
+}
+
+unsafe fn connect_with_device(
+    device: &BluetoothLEDevice,
+    tx: &mpsc::Sender<RemoteEvent>,
+    stop: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let want_svc = GUID::from_u128(ATVV_SERVICE);
+    // ★ 必须 Uncached：Windows 的 GATT 缓存会返回过期的服务/特征表，后续读写报
+    //   AccessDenied（Python 版用 winrt={"use_cached_services": False} 就是为这个）
+    let svc_res = device
+        .GetGattServicesForUuidWithCacheModeAsync(want_svc, BluetoothCacheMode::Uncached)
+        .map_err(|e| format!("枚举 GATT 服务失败：{e}"))?
+        .join()
+        .map_err(|e| format!("枚举 GATT 服务失败：{e}"))?;
+    let st = svc_res
+        .Status()
+        .map_err(|e| format!("读 GATT 状态失败：{e}"))?;
+    if !status_ok(st) {
+        return Err(format!("GATT 服务发现失败（status={}）", st.0));
+    }
+    let services = svc_res
+        .Services()
+        .map_err(|e| format!("读 GATT 服务表失败：{e}"))?;
+    let mut atvv = None;
+    for i in 0..services
+        .Size()
+        .map_err(|e| format!("读 GATT 服务数量失败：{e}"))?
+    {
+        if let Ok(s) = services.GetAt(i) {
+            if s.Uuid().ok() == Some(want_svc) {
+                atvv = Some(s);
+                break;
             }
         }
-        let service = atvv.ok_or_else(|| {
-            "缺少 ATVV 语音服务（ab5e0001）—— 遥控器可能没有语音功能，或另一个客户端正占着蓝牙通道"
-                .to_string()
-        })?;
+    }
+    let service = atvv.ok_or_else(|| {
+        "缺少 ATVV 语音服务（ab5e0001）—— 遥控器可能没有语音功能，或另一个客户端正占着蓝牙通道"
+            .to_string()
+    })?;
 
+    let inner = (|| -> Result<(), String> {
         let chr_res = service
             .GetCharacteristicsWithCacheModeAsync(BluetoothCacheMode::Uncached)
             .map_err(|e| format!("枚举语音特征失败：{e}"))?
@@ -233,7 +246,7 @@ fn connect_once(
 
         // 通知回调：只拷字节并丢进 channel（不阻塞 WinRT 线程）
         let tx_a = tx.clone();
-        let _audio_evt = audio_chr
+        let audio_token = audio_chr
             .ValueChanged(&TypedEventHandler::<
                 GattCharacteristic,
                 GattValueChangedEventArgs,
@@ -252,62 +265,74 @@ fn connect_once(
             ))
             .map_err(|e| format!("挂音频通知回调失败：{e}"))?;
         let tx_c = tx.clone();
-        let _ctl_evt = ctl_chr
-            .ValueChanged(&TypedEventHandler::<
-                GattCharacteristic,
-                GattValueChangedEventArgs,
-            >::new(
-                move |_sender: Ref<GattCharacteristic>,
-                      args: Ref<GattValueChangedEventArgs>| {
-                    if let Some(args) = args.as_ref() {
-                        if let Ok(buf) = args.CharacteristicValue() {
-                            if let Some(v) = read_buffer(&buf) {
-                                let _ = tx_c.send(RemoteEvent::Status(v));
-                            }
+        let ctl_token = match ctl_chr.ValueChanged(&TypedEventHandler::<
+            GattCharacteristic,
+            GattValueChangedEventArgs,
+        >::new(
+            move |_sender: Ref<GattCharacteristic>, args: Ref<GattValueChangedEventArgs>| {
+                if let Some(args) = args.as_ref() {
+                    if let Ok(buf) = args.CharacteristicValue() {
+                        if let Some(v) = read_buffer(&buf) {
+                            let _ = tx_c.send(RemoteEvent::Status(v));
                         }
                     }
-                    Ok(())
-                },
-            ))
-            .map_err(|e| format!("挂状态通知回调失败：{e}"))?;
+                }
+                Ok(())
+            },
+        )) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = audio_chr.RemoveValueChanged(audio_token);
+                return Err(format!("挂状态通知回调失败：{e}"));
+            }
+        };
 
         // GET_CAPS：让遥控器进入录音态
-        let caps = CryptographicBuffer::CreateFromByteArray(&GET_CAPS)
-            .map_err(|e| format!("构造 GET_CAPS 失败：{e}"))?;
-        let st = tx_chr
-            .WriteValueWithOptionAsync(&caps, GattWriteOption::WriteWithoutResponse)
-            .map_err(|e| format!("发送 GET_CAPS 失败：{e}"))?
-            .join()
-            .map_err(|e| format!("发送 GET_CAPS 失败：{e}"))?;
-        if !status_ok(st) {
-            return Err(format!("发送 GET_CAPS 失败（status={}）", st.0));
-        }
-
-        let _ = tx.send(RemoteEvent::Connected);
-
-        // 保持连接：轮询连接状态；掉线就返回重连。保持各 WinRT 对象存活到循环结束。
-        let mut miss = 0u32;
-        loop {
-            if stop.load(Ordering::Relaxed) {
-                break;
+        let run_res = (|| -> Result<(), String> {
+            let caps = CryptographicBuffer::CreateFromByteArray(&GET_CAPS)
+                .map_err(|e| format!("构造 GET_CAPS 失败：{e}"))?;
+            let st = tx_chr
+                .WriteValueWithOptionAsync(&caps, GattWriteOption::WriteWithoutResponse)
+                .map_err(|e| format!("发送 GET_CAPS 失败：{e}"))?
+                .join()
+                .map_err(|e| format!("发送 GET_CAPS 失败：{e}"))?;
+            if !status_ok(st) {
+                return Err(format!("发送 GET_CAPS 失败（status={}）", st.0));
             }
-            let connected = device
-                .ConnectionStatus()
-                .map(|s| s == BluetoothConnectionStatus::Connected)
-                .unwrap_or(false);
-            if connected {
-                miss = 0;
-            } else {
-                miss += 1;
-                if miss >= 3 {
+
+            let _ = tx.send(RemoteEvent::Connected);
+
+            // 保持连接：轮询连接状态；掉线就返回重连。保持各 WinRT 对象存活到循环结束。
+            let mut miss = 0u32;
+            loop {
+                if stop.load(Ordering::Relaxed) {
                     break;
                 }
+                let connected = device
+                    .ConnectionStatus()
+                    .map(|s| s == BluetoothConnectionStatus::Connected)
+                    .unwrap_or(false);
+                if connected {
+                    miss = 0;
+                } else {
+                    miss += 1;
+                    if miss >= 3 {
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(300));
             }
-            thread::sleep(Duration::from_millis(300));
-        }
-        let _ = (&tx_chr, &audio_chr, &ctl_chr, &_audio_evt, &_ctl_evt);
-        Ok(())
-    }
+            Ok(())
+        })();
+
+        // 显式注销 WinRT 回调，避免重连时残留幽灵占用（GATT status=3 / AccessDenied）
+        let _ = audio_chr.RemoveValueChanged(audio_token);
+        let _ = ctl_chr.RemoveValueChanged(ctl_token);
+        run_res
+    })();
+
+    let _ = service.Close();
+    inner
 }
 
 // 让 windows crate 的接口 trait 在未显式使用时也不报 unused（编译期零开销）

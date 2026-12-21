@@ -160,25 +160,25 @@ pub struct Agc {
     decay: f32,
     peak: f32,
     gain: f32,
-    blocks: u32,
 }
 
 impl Agc {
+    /// 遥控器麦克风原始电平偏小，初始增益从 3.5 起步，避免开头前几百毫秒声音过小被 VAD 丢弃。
+    const INIT_GAIN: f32 = 3.5;
+
     pub fn new() -> Self {
         Self {
             target: 0.35,
             lo: 1.0,
             hi: 12.0,
-            decay: 0.995,
+            decay: 0.992,
             peak: 0.0,
-            gain: 1.0,
-            blocks: 0,
+            gain: Self::INIT_GAIN,
         }
     }
     pub fn reset(&mut self) {
         self.peak = 0.0;
-        self.gain = 1.0;
-        self.blocks = 0;
+        self.gain = Self::INIT_GAIN;
     }
     pub fn process(&mut self, x: &mut [f32]) {
         let mut peak: f32 = 0.0;
@@ -189,11 +189,12 @@ impl Agc {
             }
         }
         self.peak = peak.max(self.peak * self.decay);
-        if self.blocks % 20 == 0 && self.peak > 1e-4 {
-            let want = self.target / self.peak;
-            self.gain = want.clamp(self.lo, self.hi);
+        if self.peak > 1e-4 {
+            let want = (self.target / self.peak).clamp(self.lo, self.hi);
+            // 大声快压（attack）、小声缓升（release），避免硬跳或冷启动锁死在 1.0
+            let alpha = if want < self.gain { 0.25 } else { 0.06 };
+            self.gain += (want - self.gain) * alpha;
         }
-        self.blocks = self.blocks.wrapping_add(1);
         let g = self.gain;
         for v in x.iter_mut() {
             *v *= g;

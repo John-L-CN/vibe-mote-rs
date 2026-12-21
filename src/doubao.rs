@@ -14,19 +14,31 @@
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
-use tokio::time::MissedTickBehavior;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 use uuid::Uuid;
+
+/// 全局复用的异步运行时，避免每次按下语音键都重新创建 OS 线程与 Tokio Runtime。
+fn shared_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("doubao-rt")
+            .enable_io()
+            .enable_time()
+            .build()
+            .expect("failed to build shared tokio runtime")
+    })
+}
 
 // ============================================================ 协议常量
 pub const REGISTER_URL: &str = "https://log.snssdk.com/service/2/device_register/";
@@ -116,6 +128,7 @@ fn id_string(v: Option<&Value>) -> Option<String> {
 struct DErr {
     msg: String,
     retryable: bool,
+    auth_error: bool,
 }
 
 impl DErr {
@@ -123,6 +136,15 @@ impl DErr {
         Self {
             msg: msg.into(),
             retryable,
+            auth_error: false,
+        }
+    }
+
+    fn auth(msg: impl Into<String>) -> Self {
+        Self {
+            msg: msg.into(),
+            retryable: true,
+            auth_error: true,
         }
     }
 }
@@ -184,7 +206,10 @@ pub fn save_creds(path: &Path, creds: &Creds) -> Result<(), String> {
         now_ms()
     ));
     fs::write(&tmp, body).map_err(|e| format!("保存豆包凭据失败：{e}"))?;
-    fs::rename(&tmp, path).map_err(|e| format!("保存豆包凭据失败：{e}"))?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("保存豆包凭据失败：{e}"));
+    }
     Ok(())
 }
 
@@ -491,7 +516,7 @@ fn parse_result_json(raw: &str) -> Option<(String, bool)> {
     for item in results {
         if let Some(t) = item.get("text").and_then(|x| x.as_str()) {
             if !t.is_empty() {
-                text = t.to_string();
+                text.push_str(t);
             }
         }
         if item.get("is_interim").and_then(|x| x.as_bool()) == Some(false) {
@@ -516,19 +541,54 @@ fn parse_result_json(raw: &str) -> Option<(String, bool)> {
 }
 
 struct RecvState {
-    last_text: String,
-    final_text: String,
+    /// 同一 Session 内已经定稿封存的前序句子（长句/多句连说时服务端会按 VAD 切句，
+    /// 新一句的 result_json 不再包含前面的句子；必须累积保存，否则流式替换会把前面全删光）。
+    committed: String,
+    /// 当前正在识别的这一句文本
+    current: String,
+    /// 当前句是否已收到终态（is_final / vad_finished / nonstream_result）
+    current_finalized: bool,
     finished: bool,
     error: Option<DErr>,
+}
+
+fn ends_with_sentence_punct(s: &str) -> bool {
+    matches!(
+        s.trim_end().chars().last(),
+        Some('。' | '！' | '？' | '.' | '!' | '?' | '；' | ';')
+    )
+}
+
+fn shares_prefix(a: &str, b: &str) -> bool {
+    let mut ca = a.chars();
+    let mut cb = b.chars();
+    match (ca.next(), cb.next()) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
 }
 
 impl RecvState {
     fn new() -> Self {
         Self {
-            last_text: String::new(),
-            final_text: String::new(),
+            committed: String::new(),
+            current: String::new(),
+            current_finalized: false,
             finished: false,
             error: None,
+        }
+    }
+
+    fn full_text(&self) -> String {
+        if self.committed.is_empty() {
+            self.current.clone()
+        } else if self.current.is_empty() {
+            self.committed.clone()
+        } else {
+            let mut out = String::with_capacity(self.committed.len() + self.current.len());
+            out.push_str(&self.committed);
+            out.push_str(&self.current);
+            out
         }
     }
 
@@ -541,7 +601,19 @@ impl RecvState {
                 } else if r.status_code != 0 {
                     detail = format!("{detail}（code {}）", r.status_code);
                 }
-                self.error = Some(DErr::new(format!("豆包语音识别失败：{detail}"), true));
+                let lower = detail.to_ascii_lowercase();
+                let is_auth = lower.contains("token")
+                    || lower.contains("auth")
+                    || lower.contains("unauthor")
+                    || lower.contains("forbidden")
+                    || r.status_code == 401
+                    || r.status_code == 403;
+                let msg = format!("豆包语音识别失败：{detail}");
+                self.error = Some(if is_auth {
+                    DErr::auth(msg)
+                } else {
+                    DErr::new(msg, true)
+                });
                 self.finished = true;
                 return None;
             }
@@ -553,12 +625,51 @@ impl RecvState {
         }
         if !r.result_json.is_empty() {
             if let Some((text, is_final)) = parse_result_json(&r.result_json) {
-                if is_final && !text.is_empty() {
-                    self.final_text = text.clone();
-                }
                 if !text.is_empty() {
-                    self.last_text = text.clone();
-                    return Some((text, is_final));
+                    // 若服务端下发了包含已封存前缀的整段复核结果，避免重复拼接
+                    if !self.committed.is_empty() && text.starts_with(&self.committed) {
+                        self.committed.clear();
+                        self.current = text;
+                        self.current_finalized = is_final;
+                        return Some((self.full_text(), is_final));
+                    }
+
+                    if self.current_finalized {
+                        if !is_final {
+                            // 上一句已终态，新包重新进入 interim → 明确开启新一句
+                            self.committed.push_str(&self.current);
+                            self.current = text;
+                            self.current_finalized = false;
+                        } else if !self.current.is_empty()
+                            && ends_with_sentence_punct(&self.current)
+                            && !shares_prefix(&self.current, &text)
+                            && self.current.chars().count() >= 4
+                        {
+                            // 上一句已以句末标点终态，新包直接出终态且开头完全不同 → 新一句
+                            self.committed.push_str(&self.current);
+                            self.current = text;
+                            self.current_finalized = true;
+                        } else {
+                            // 同一句的二 pass / 三 pass 终态修订
+                            self.current = text;
+                            self.current_finalized = true;
+                        }
+                    } else {
+                        // 兜底：若上一句已经较长且以句末标点结尾，而新包突然变成极短且完全不同的开头，
+                        // 即使没收到显式 is_vad_finished 也按切句封存，避免删掉前面所有字。
+                        let cur_chars = self.current.chars().count();
+                        let new_chars = text.chars().count();
+                        if cur_chars >= 10
+                            && new_chars <= 4
+                            && ends_with_sentence_punct(&self.current)
+                            && !shares_prefix(&self.current, &text)
+                        {
+                            self.committed.push_str(&self.current);
+                        }
+                        self.current = text;
+                        self.current_finalized = is_final;
+                    }
+                    return Some((self.full_text(), is_final));
                 }
             }
         }
@@ -566,12 +677,7 @@ impl RecvState {
     }
 
     fn text(&self) -> String {
-        let t = if !self.final_text.trim().is_empty() {
-            &self.final_text
-        } else {
-            &self.last_text
-        };
-        t.trim().to_string()
+        self.full_text().trim().to_string()
     }
 }
 
@@ -593,7 +699,7 @@ impl Default for StreamOptions {
             space_cn_en_nb: false,
             space_newline: false,
             app_name: SESSION_APP_NAME.to_string(),
-            timeout: Duration::from_secs(60),
+            timeout: Duration::from_secs(130),
             connect_timeout: Duration::from_secs(12),
         }
     }
@@ -642,6 +748,27 @@ impl DoubaoClient {
         let c = register_and_fetch(&self.agent, &self.creds_path)?;
         *guard = Some(c.clone());
         Ok(c)
+    }
+
+    /// 优先沿用已有 device_id 刷新 ASR token；仅当刷新失败或无 device_id 时才重新注册设备。
+    pub fn refresh_token(&self) -> Result<Creds, String> {
+        let existing = {
+            let guard = self.creds.lock().unwrap();
+            guard.clone().or_else(|| load_creds(&self.creds_path))
+        };
+        if let Some(mut c) = existing {
+            if !c.device_id.is_empty() {
+                if let Ok(tok) = fetch_token(&self.agent, &c.device_id, &c.cdid) {
+                    c.token = tok;
+                    c.saved_at = now_ms() / 1000;
+                    let _ = save_creds(&self.creds_path, &c);
+                    let mut guard = self.creds.lock().unwrap();
+                    *guard = Some(c.clone());
+                    return Ok(c);
+                }
+            }
+        }
+        self.ensure_creds(true)
     }
 
     /// 二次纠错（智能文字整理）。失败返回 Err，由调用方沿用 ASR 原文。
@@ -714,6 +841,7 @@ impl DoubaoClient {
                 buf: Mutex::new(Vec::new()),
                 finished: AtomicBool::new(false),
                 cancelled: AtomicBool::new(false),
+                audio_notify: tokio::sync::Notify::new(),
                 cancel_notify: tokio::sync::Notify::new(),
             }),
             client: Arc::clone(self),
@@ -751,7 +879,9 @@ struct Shared {
     buf: Mutex<Vec<u8>>,
     finished: AtomicBool,
     cancelled: AtomicBool,
-    /// 取消时立即唤醒正在等网络回包的 ASR 线程（否则要等到 ws 超时）
+    /// 新音频到达或 finish() 时立即唤醒发送循环（替代 8ms 轮询）
+    audio_notify: tokio::sync::Notify,
+    /// 取消时立即唤醒正在等网络回包的 ASR 任务（否则要等到 ws 超时）
     cancel_notify: tokio::sync::Notify,
 }
 
@@ -770,9 +900,9 @@ impl StreamSession {
             return;
         }
         let me = Arc::clone(self);
-        let _ = std::thread::Builder::new()
-            .name("doubao-asr".into())
-            .spawn(move || me.run());
+        shared_runtime().spawn(async move {
+            me.run_async().await;
+        });
     }
 
     pub fn feed(&self, pcm: &[u8]) {
@@ -785,10 +915,12 @@ impl StreamSession {
             return;
         }
         self.shared.buf.lock().unwrap().extend_from_slice(pcm);
+        self.shared.audio_notify.notify_one();
     }
 
     pub fn finish(&self) {
         self.shared.finished.store(true, Ordering::SeqCst);
+        self.shared.audio_notify.notify_one();
     }
 
     pub fn cancel(&self) {
@@ -796,15 +928,22 @@ impl StreamSession {
         self.shared.finished.store(true, Ordering::SeqCst);
         // notify_one 会留一个 permit：即使取消发生在等待之前，后面的 notified() 也会立即返回
         self.shared.cancel_notify.notify_one();
+        self.shared.audio_notify.notify_one();
     }
 
-    fn run(self: Arc<Self>) {
+    async fn run_async(self: Arc<Self>) {
         let mut raw = String::new();
         let mut final_text = String::new();
         let mut error: Option<String> = None;
         let mut organize_error: Option<String> = None;
         let mut polished = false;
-        let mut creds = match self.client.ensure_creds(false) {
+
+        let client_for_creds = Arc::clone(&self.client);
+        let mut creds = match tokio::task::spawn_blocking(move || client_for_creds.ensure_creds(false))
+            .await
+            .map_err(|e| format!("凭据任务异常：{e}"))
+            .and_then(|r| r)
+        {
             Ok(c) => c,
             Err(e) => {
                 (self.on_done)(StreamResult {
@@ -814,22 +953,36 @@ impl StreamSession {
                 return;
             }
         };
-        let mut res = self.run_transcribe(&creds);
-        // 服务端偶发 "service discovery failure" / 连接被关闭：换新凭据或稍等后重试（最多 2 次）
-        let mut retries = 0;
+
+        let mut res = self.transcribe_async(&creds).await;
+        // 服务端偶发 "service discovery failure" / 连接被关闭：最多重试 2 次。
+        // 仅在认证失败或第 2 次重试时刷新 token（且优先复用 device_id），避免普通抖动就反复重注册设备。
+        let mut retries = 0u32;
         while let Err(e) = &res {
             if !e.retryable || self.shared.cancelled.load(Ordering::Relaxed) || retries >= 2 {
                 break;
             }
             retries += 1;
-            std::thread::sleep(Duration::from_millis(250 * retries as u64));
-            if retries == 1 {
-                if let Ok(fresh) = self.client.ensure_creds(true) {
+            let wait = Duration::from_millis(250 * retries as u64);
+            tokio::select! {
+                biased;
+                _ = self.shared.cancel_notify.notified() => break,
+                _ = tokio::time::sleep(wait) => {}
+            }
+            if self.shared.cancelled.load(Ordering::Relaxed) {
+                break;
+            }
+            if e.auth_error || retries == 2 {
+                let c2 = Arc::clone(&self.client);
+                if let Ok(Ok(fresh)) =
+                    tokio::task::spawn_blocking(move || c2.refresh_token()).await
+                {
                     creds = fresh;
                 }
             }
-            res = self.run_transcribe(&creds);
+            res = self.transcribe_async(&creds).await;
         }
+
         match res {
             Ok(t) => {
                 raw = t;
@@ -837,24 +990,35 @@ impl StreamSession {
             }
             Err(e) => error = Some(e.msg),
         }
-        // 空白识别结果不算错误：当作“本段没说话/太短”，由 UI 直接收起悬浮标志，
-        // 不要闪红（之前的实现会把它包成错误 → 麦克风变红 1.5 秒）。
-        if error.is_none() && self.opts.organize && !raw.trim().is_empty() {
-            match self.client.organize(
-                &raw,
-                self.opts.space_cn_en_nb,
-                self.opts.space_newline,
-                Some(creds.device_id.as_str()),
-            ) {
-                Ok(t) if !t.trim().is_empty() => {
+        // 空白识别结果不算错误：当作“本段没说话/太短”，由 UI 决定续接或收起，不要闪红。
+        if error.is_none()
+            && !self.shared.cancelled.load(Ordering::Relaxed)
+            && self.opts.organize
+            && !raw.trim().is_empty()
+        {
+            let c2 = Arc::clone(&self.client);
+            let raw_clone = raw.clone();
+            let space_cn_en_nb = self.opts.space_cn_en_nb;
+            let space_newline = self.opts.space_newline;
+            let did = creds.device_id.clone();
+            let org_res = tokio::task::spawn_blocking(move || {
+                c2.organize(&raw_clone, space_cn_en_nb, space_newline, Some(did.as_str()))
+            })
+            .await;
+            match org_res {
+                Ok(Ok(t)) if !t.trim().is_empty() => {
                     if t != raw {
                         polished = true;
                     }
                     final_text = t;
                 }
-                Ok(_) => final_text = raw.clone(),
-                Err(e) => {
+                Ok(Ok(_)) => final_text = raw.clone(),
+                Ok(Err(e)) => {
                     organize_error = Some(e);
+                    final_text = raw.clone();
+                }
+                Err(e) => {
+                    organize_error = Some(format!("二次纠错任务异常：{e}"));
                     final_text = raw.clone();
                 }
             }
@@ -866,15 +1030,6 @@ impl StreamSession {
             organize_error,
             polished,
         });
-    }
-
-    fn run_transcribe(&self, creds: &Creds) -> Result<String, DErr> {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .enable_time()
-            .build()
-            .map_err(|e| DErr::new(format!("创建运行时失败：{e}"), false))?;
-        rt.block_on(self.transcribe_async(creds))
     }
 
     async fn transcribe_async(&self, creds: &Creds) -> Result<String, DErr> {
@@ -952,12 +1107,11 @@ impl StreamSession {
         )
         .await?;
 
-        // 流式发送音频：每有 640B 就发一帧；同时接收中间结果。
+        // 流式发送音频：事件驱动（零轮询），每有 640B 就发一帧；同时接收中间结果。
+        // 握手期间积攒的帧分批节流发出（每批最多 4 帧后让出 4ms），避免 0ms burst 触发服务端 VAD 秒断。
         let mut sent = 0usize;
         let mut frames = 0u32;
         let base_ts = now_ms();
-        let mut tick = tokio::time::interval(Duration::from_millis(8));
-        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             if st.finished {
                 break;
@@ -971,47 +1125,95 @@ impl StreamSession {
             if Instant::now() >= deadline {
                 return Err(DErr::new("豆包语音识别超时", true));
             }
+
+            // 先把已就绪的完整帧发送出去（每轮最多 4 帧，避免 burst 压垮 VAD/缓冲）
+            let mut batch_sent = 0u32;
+            while batch_sent < 4 {
+                let chunk = {
+                    let buf = self.shared.buf.lock().unwrap();
+                    if buf.len() >= sent + FRAME_BYTES {
+                        Some(buf[sent..sent + FRAME_BYTES].to_vec())
+                    } else {
+                        None
+                    }
+                };
+                let Some(chunk) = chunk else { break };
+                let state = if frames == 0 {
+                    FRAME_STATE_FIRST
+                } else {
+                    FRAME_STATE_MIDDLE
+                };
+                let payload = format!(
+                    r#"{{"extra":{{}},"timestamp_ms":{}}}"#,
+                    base_ts + frames as i64 * FRAME_MS
+                );
+                let msg = encode_request(
+                    token,
+                    "TaskRequest",
+                    Some(&payload),
+                    Some(&chunk),
+                    &rid,
+                    Some(state),
+                );
+                ws.send(Message::Binary(msg.into()))
+                    .await
+                    .map_err(|e| DErr::new(format!("发送音频失败：{e}"), true))?;
+                sent += FRAME_BYTES;
+                frames += 1;
+                batch_sent += 1;
+            }
+
             if self.shared.finished.load(Ordering::Relaxed) {
                 break;
             }
-            tokio::select! {
-                biased;
-                _ = self.shared.cancel_notify.notified() => {
-                    return Err(DErr::new("已取消", false));
-                }
-                _ = tick.tick() => {
-                    loop {
-                        let chunk = {
-                            let buf = self.shared.buf.lock().unwrap();
-                            if buf.len() >= sent + FRAME_BYTES {
-                                Some(buf[sent..sent + FRAME_BYTES].to_vec())
-                            } else {
-                                None
-                            }
-                        };
-                        let Some(chunk) = chunk else { break; };
-                        let state = if frames == 0 { FRAME_STATE_FIRST } else { FRAME_STATE_MIDDLE };
-                        let payload = format!(r#"{{"extra":{{}},"timestamp_ms":{}}}"#, base_ts + frames as i64 * FRAME_MS);
-                        let msg = encode_request(token, "TaskRequest", Some(&payload), Some(&chunk), &rid, Some(state));
-                        ws.send(Message::Binary(msg.into())).await
-                            .map_err(|e| DErr::new(format!("发送音频失败：{e}"), true))?;
-                        sent += FRAME_BYTES;
-                        frames += 1;
+
+            // 如果还有积压帧，短暂让出 4ms 顺便处理服务端回包；否则事件驱动等待新音频或回包
+            let has_more = {
+                let buf = self.shared.buf.lock().unwrap();
+                buf.len() >= sent + FRAME_BYTES
+            };
+            let deadline_sleep =
+                tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+            tokio::pin!(deadline_sleep);
+            if has_more {
+                tokio::select! {
+                    biased;
+                    _ = self.shared.cancel_notify.notified() => {
+                        return Err(DErr::new("已取消", false));
                     }
+                    msg = ws.next() => {
+                        match msg {
+                            Some(Ok(m)) => handle_ws_msg(m, &mut ws, &mut st, &self.on_partial).await?,
+                            Some(Err(e)) => return Err(DErr::new(format!("豆包语音连接异常：{e}"), true)),
+                            None => return Err(DErr::new("豆包语音连接已关闭", true)),
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(4)) => {}
                 }
-                msg = ws.next() => {
-                    match msg {
-                        Some(Ok(m)) => handle_ws_msg(m, &mut ws, &mut st, &self.on_partial).await?,
-                        Some(Err(e)) => return Err(DErr::new(format!("豆包语音连接异常：{e}"), true)),
-                        None => return Err(DErr::new("豆包语音连接已关闭", true)),
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = self.shared.cancel_notify.notified() => {
+                        return Err(DErr::new("已取消", false));
+                    }
+                    _ = &mut deadline_sleep => {
+                        return Err(DErr::new("豆包语音识别超时", true));
+                    }
+                    _ = self.shared.audio_notify.notified() => {}
+                    msg = ws.next() => {
+                        match msg {
+                            Some(Ok(m)) => handle_ws_msg(m, &mut ws, &mut st, &self.on_partial).await?,
+                            Some(Err(e)) => return Err(DErr::new(format!("豆包语音连接异常：{e}"), true)),
+                            None => return Err(DErr::new("豆包语音连接已关闭", true)),
+                        }
                     }
                 }
             }
         }
 
-        // 收尾：如果用户松手时还有没发完的音频（比如连接/注册比说话还慢），在这里全部发完；
-        // 最后一段不足 640B 补零成 LAST 帧；正好发完但发过帧则补一帧静音 LAST；
-        // 完全没有音频就只发 FinishSession。然后等 SessionFinished / 失败 / 超时。
+        // 收尾：如果用户松手时还有没发完的音频，在这里全部发完；
+        // 最后一段不足 640B 补零成 LAST 帧；若整段只有 1 帧（FIRST）或正好发完但发过帧，
+        // 则补一帧静音 LAST；完全没有音频就只发 FinishSession。
         if !st.finished && st.error.is_none() {
             let rem = {
                 let buf = self.shared.buf.lock().unwrap();
@@ -1021,6 +1223,7 @@ impl StreamSession {
                     buf[sent..].to_vec()
                 }
             };
+            let mut sent_last = false;
             if !rem.is_empty() {
                 let chunks = (rem.len() + FRAME_BYTES - 1) / FRAME_BYTES;
                 for i in 0..chunks {
@@ -1031,31 +1234,54 @@ impl StreamSession {
                     let is_first = frames == 0;
                     let is_last = i == chunks - 1 && (frames > 0 || chunks > 1);
                     let state = if is_last {
+                        sent_last = true;
                         FRAME_STATE_LAST
                     } else if is_first {
                         FRAME_STATE_FIRST
                     } else {
                         FRAME_STATE_MIDDLE
                     };
-                    let payload = format!(r#"{{"extra":{{}},"timestamp_ms":{}}}"#, base_ts + frames as i64 * FRAME_MS);
-                    let msg = encode_request(token, "TaskRequest", Some(&payload), Some(&audio), &rid, Some(state));
-                    ws.send(Message::Binary(msg.into())).await
+                    let payload = format!(
+                        r#"{{"extra":{{}},"timestamp_ms":{}}}"#,
+                        base_ts + frames as i64 * FRAME_MS
+                    );
+                    let msg = encode_request(
+                        token,
+                        "TaskRequest",
+                        Some(&payload),
+                        Some(&audio),
+                        &rid,
+                        Some(state),
+                    );
+                    ws.send(Message::Binary(msg.into()))
+                        .await
                         .map_err(|e| DErr::new(format!("发送末段音频失败：{e}"), true))?;
                     frames += 1;
                 }
-            } else if frames > 0 {
-                let audio = vec![0u8; FRAME_BYTES];
-                let payload = format!(r#"{{"extra":{{}},"timestamp_ms":{}}}"#, base_ts + frames as i64 * FRAME_MS);
-                let msg = encode_request(token, "TaskRequest", Some(&payload), Some(&audio), &rid, Some(FRAME_STATE_LAST));
-                ws.send(Message::Binary(msg.into())).await
-                    .map_err(|e| DErr::new(format!("发送末帧失败：{e}"), true))?;
-                frames += 1;
             }
-            let _ = frames;
+            if frames > 0 && !sent_last {
+                let audio = vec![0u8; FRAME_BYTES];
+                let payload = format!(
+                    r#"{{"extra":{{}},"timestamp_ms":{}}}"#,
+                    base_ts + frames as i64 * FRAME_MS
+                );
+                let msg = encode_request(
+                    token,
+                    "TaskRequest",
+                    Some(&payload),
+                    Some(&audio),
+                    &rid,
+                    Some(FRAME_STATE_LAST),
+                );
+                ws.send(Message::Binary(msg.into()))
+                    .await
+                    .map_err(|e| DErr::new(format!("发送末帧失败：{e}"), true))?;
+            }
             let finish = encode_request(token, "FinishSession", None, None, &rid, None);
-            ws.send(Message::Binary(finish.into())).await
+            ws.send(Message::Binary(finish.into()))
+                .await
                 .map_err(|e| DErr::new(format!("发送 FinishSession 失败：{e}"), true))?;
-            let wait_deadline = Instant::now() + self.opts.timeout;
+            let wait_deadline = Instant::now() + self.opts.timeout.min(Duration::from_secs(20));
             while !st.finished && st.error.is_none() {
                 if self.shared.cancelled.load(Ordering::Relaxed) {
                     return Err(DErr::new("已取消", false));
@@ -1226,6 +1452,71 @@ pub fn read_wav_pcm(path: &Path) -> Result<Vec<u8>, String> {
     Ok(pcm)
 }
 
-// 保留一个空闲的 VecDeque 类型引用，避免删代码后忘记导入（编译期常量保证零开销）
-#[allow(dead_code)]
-fn _unused(_: VecDeque<u8>) {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_resp(text: &str, is_interim: bool, vad_finished: bool) -> AsrResp {
+        AsrResp {
+            message_type: "TaskResponse".into(),
+            status_code: 0,
+            status_message: String::new(),
+            result_json: serde_json::json!({
+                "results": [{
+                    "text": text,
+                    "is_interim": is_interim,
+                    "is_vad_finished": vad_finished,
+                }]
+            })
+            .to_string(),
+        }
+    }
+
+    #[test]
+    fn recv_state_accumulates_multiple_utterances() {
+        let mut st = RecvState::new();
+        assert_eq!(
+            st.absorb(&mk_resp("主机座椅就是", true, false)),
+            Some(("主机座椅就是".into(), false))
+        );
+        assert_eq!(
+            st.absorb(&mk_resp("主机座椅就是左翻转。", false, true)),
+            Some(("主机座椅就是左翻转。".into(), true))
+        );
+        // 同一 Session 内第二句开始（is_interim 重新为 true）
+        assert_eq!(
+            st.absorb(&mk_resp("摇", true, false)),
+            Some(("主机座椅就是左翻转。摇".into(), false))
+        );
+        assert_eq!(
+            st.absorb(&mk_resp("摇杆的作用。", false, true)),
+            Some(("主机座椅就是左翻转。摇杆的作用。".into(), true))
+        );
+        assert_eq!(st.text(), "主机座椅就是左翻转。摇杆的作用。");
+    }
+
+    #[test]
+    fn recv_state_keeps_twopass_revision_on_same_utterance() {
+        let mut st = RecvState::new();
+        assert_eq!(
+            st.absorb(&mk_resp("今天天气很好。", false, true)),
+            Some(("今天天气很好。".into(), true))
+        );
+        // 同句二 pass 终态修订不应重复拼接
+        assert_eq!(
+            st.absorb(&mk_resp("今天天气真好！", false, true)),
+            Some(("今天天气真好！".into(), true))
+        );
+        assert_eq!(st.text(), "今天天气真好！");
+    }
+
+    #[test]
+    fn recv_state_fallback_when_vad_flag_missing() {
+        let mut st = RecvState::new();
+        st.absorb(&mk_resp("往左翻转右翻转，对应的是。", true, false));
+        assert_eq!(
+            st.absorb(&mk_resp("摇", true, false)),
+            Some(("往左翻转右翻转，对应的是。摇".into(), false))
+        );
+    }
+}
