@@ -221,8 +221,89 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
 @keyframes toastin{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
 .tabnum{font-variant-numeric:tabular-nums}
 
+/* ===================== 拟真 Chromecast 遥控器按键页 ===================== */
+.keys-split{display:grid;grid-template-columns:286px minmax(0,1fr);gap:18px;align-items:start}
+.remote-stage{display:flex;justify-content:center;align-items:flex-start;padding:10px 6px 6px}
+.remote-wrap{position:relative;display:flex;align-items:center}
+.remote-body{
+  width:196px;padding:20px 18px 24px;border-radius:56px;
+  background:linear-gradient(180deg,#ffffff 0%,#f1f3f8 100%);
+  border:1.5px solid var(--gray-6);
+  box-shadow:0 18px 36px -14px rgba(28,32,36,.22),inset 0 2px 4px rgba(255,255,255,.9),inset 0 -3px 8px rgba(28,32,36,.06);
+  display:flex;flex-direction:column;align-items:center;gap:14px;
+}
+[data-theme="dark"] .remote-body{
+  background:linear-gradient(180deg,#252830 0%,#1a1c22 100%);
+  border-color:var(--gray-7);
+  box-shadow:0 20px 40px -14px rgba(0,0,0,.7),inset 0 1px 2px rgba(255,255,255,.08);
+}
+.rm-dpad{
+  position:relative;width:136px;height:136px;border-radius:50%;
+  background:var(--gray-2);border:1.5px solid var(--gray-6);
+  box-shadow:inset 0 2px 6px rgba(0,0,0,.07);
+}
+[data-theme="dark"] .rm-dpad{background:#16181d;border-color:#3a3f4a;box-shadow:inset 0 2px 8px rgba(0,0,0,.45)}
+.rm-btn{
+  border:1px solid var(--gray-6);background:var(--panel);color:var(--fg);
+  cursor:pointer;font:inherit;display:flex;flex-direction:column;align-items:center;justify-content:center;
+  transition:transform .08s var(--ease),background .14s,border-color .14s,box-shadow .14s;
+  padding:0;user-select:none;
+}
+.rm-btn:hover{border-color:var(--accent-8);background:var(--accent-1)}
+.rm-btn.selected{border-color:var(--accent);box-shadow:0 0 0 2.5px rgba(77,107,254,.28);background:var(--accent-2)}
+.rm-btn.active{transform:scale(.92);background:var(--accent) !important;border-color:var(--accent) !important;color:#fff !important;box-shadow:0 0 18px rgba(77,107,254,.55)}
+.rm-btn.active .rm-sub{color:rgba(255,255,255,.9) !important}
+.rm-dir{
+  position:absolute;width:44px;height:36px;border-radius:12px;border-color:transparent;background:transparent;
+}
+.rm-dir:hover{background:rgba(77,107,254,.10);border-color:transparent}
+.rm-dir.selected{background:var(--accent-2);border-color:var(--accent)}
+.rm-dir.up{top:4px;left:50%;transform:translateX(-50%)}
+.rm-dir.down{bottom:4px;left:50%;transform:translateX(-50%)}
+.rm-dir.left{left:4px;top:50%;transform:translateY(-50%);width:36px;height:44px}
+.rm-dir.right{right:4px;top:50%;transform:translateY(-50%);width:36px;height:44px}
+.rm-ok{
+  position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);
+  width:52px;height:52px;border-radius:50%;
+  box-shadow:0 2px 6px rgba(0,0,0,.10);
+}
+.rm-row{display:grid;grid-template-columns:1fr 1fr;gap:12px;width:100%}
+.rm-circle{width:54px;height:54px;border-radius:50%;margin:0 auto;box-shadow:0 2px 5px rgba(0,0,0,.07)}
+.rm-pill{height:38px;border-radius:12px;width:100%;box-shadow:0 2px 5px rgba(0,0,0,.06)}
+.rm-voice{
+  background:linear-gradient(145deg,#4d6bfe,#3652e0) !important;
+  border-color:#3652e0 !important;color:#fff !important;cursor:default;
+}
+.rm-voice .rm-sub{color:rgba(255,255,255,.88) !important}
+.rm-yt .rm-ic{color:#e52d27;font-weight:700;font-size:11.5px}
+.rm-nf .rm-ic{color:#d81f26;font-weight:800;font-size:10.5px;letter-spacing:.3px}
+.rm-ic{font-size:14px;line-height:1.1;font-weight:600}
+.rm-sub{font-size:9.8px;color:var(--accent-11);line-height:1.15;margin-top:1px;max-width:92%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rm-logo{font-size:11px;font-weight:700;color:var(--muted-2);letter-spacing:1px;margin-top:4px}
+.rm-rocker{
+  margin-left:8px;display:flex;flex-direction:column;gap:4px;
+  padding:5px 4px;border-radius:14px;background:var(--gray-3);border:1px solid var(--gray-6);
+}
+.rm-vol{width:46px;height:52px;border-radius:10px}
+
+.preset-row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.chip-row{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.chip{
+  font:inherit;font-size:11.8px;padding:4px 9px;border-radius:999px;
+  border:1px solid var(--line);background:var(--gray-2);color:var(--muted);cursor:pointer;
+}
+.chip:hover{border-color:var(--accent-8);color:var(--accent-11);background:var(--accent-1)}
+.guide-table{width:100%;border-collapse:collapse;font-size:12.6px;margin-top:6px}
+.guide-table th,.guide-table td{padding:7px 8px;border-bottom:1px solid var(--line-soft);text-align:left;vertical-align:middle}
+.guide-table th{font-size:11.6px;color:var(--muted-2);font-weight:600}
+.guide-table tr:last-child td{border-bottom:none}
+.guide-table tr.is-sel{background:var(--accent-1)}
+.guide-table tr{cursor:pointer}
+.guide-table code{background:var(--gray-3);border:1px solid var(--line);border-radius:6px;padding:1px 6px;font-family:ui-monospace,Consolas,monospace;font-size:11.6px}
+
 @media (max-width:900px){
   .grid{grid-template-columns:1fr}
+  .keys-split{grid-template-columns:1fr}
 }
 @media (max-width:760px){
   .app{flex-direction:column}
@@ -391,12 +472,104 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
       <!-- ==================== 按键 ==================== -->
       <section class="page" id="page-keys" hidden>
         <div class="card">
-          <div class="card-title">遥控器其他按键（USBPcap 原生接管）</div>
-          <div class="switch-row"><label class="switch"><input type="checkbox" id="keys_enabled"><span>启用遥控器普通按键映射</span></label></div>
-          <div class="hint">通过官方签名 USBPcap 旁路读取蓝牙 HID 原始报文，无需 Frida。支持单键（<code>UP</code> / <code>ENTER</code> / <code>VOLUME_UP</code>）、组合键（<code>CTRL+C</code> / <code>ALT+TAB</code> / <code>WIN+D</code>）、滚轮（<code>SCROLL_UP</code> / <code>SCROLL_DOWN</code>），留空表示禁用。</div>
-          <div class="grid" id="keyMapGrid" style="margin-top:14px"></div>
-          <div class="row" style="margin-top:16px">
-            <button class="btn primary" type="button" data-save>保存按键映射</button>
+          <div class="row" style="justify-content:space-between">
+            <div>
+              <div class="card-title" style="margin-bottom:4px">遥控器按键说明与映射</div>
+              <div class="hint" style="margin-top:0">点击左侧遥控器上的任意键即可改键；按下实体遥控器按键时，对应键帽会实时高亮。</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="keys_enabled"><span>启用普通按键</span></label>
+          </div>
+          <div class="preset-row">
+            <button class="btn" type="button" data-preset="web_ai">套用：AGY / DSH 网页版（推荐）</button>
+            <button class="btn" type="button" data-preset="desktop">套用：通用桌面导航</button>
+            <button class="btn" type="button" data-preset="coding">套用：AI 审批 / Coding</button>
+            <button class="btn primary" type="button" data-save style="margin-left:auto">保存按键映射</button>
+          </div>
+        </div>
+
+        <div class="keys-split" style="margin-top:14px">
+          <!-- 左侧：Google TV / Chromecast 遥控器实物交互图 -->
+          <div class="card">
+            <div class="card-title">Chromecast 遥控器图解</div>
+            <div class="remote-stage">
+              <div class="remote-wrap">
+                <div class="remote-body">
+                  <div class="rm-dpad">
+                    <button class="rm-btn rm-dir up" type="button" data-rkey="up" title="方向键 上"><span class="rm-ic">▲</span><span class="rm-sub" data-rlabel="up"></span></button>
+                    <button class="rm-btn rm-dir down" type="button" data-rkey="down" title="方向键 下"><span class="rm-ic">▼</span><span class="rm-sub" data-rlabel="down"></span></button>
+                    <button class="rm-btn rm-dir left" type="button" data-rkey="left" title="方向键 左"><span class="rm-ic">◀</span><span class="rm-sub" data-rlabel="left"></span></button>
+                    <button class="rm-btn rm-dir right" type="button" data-rkey="right" title="方向键 右"><span class="rm-ic">▶</span><span class="rm-sub" data-rlabel="right"></span></button>
+                    <button class="rm-btn rm-ok" type="button" data-rkey="ok" title="OK 确认"><span class="rm-ic">OK</span><span class="rm-sub" data-rlabel="ok"></span></button>
+                  </div>
+
+                  <div class="rm-row">
+                    <button class="rm-btn rm-circle" type="button" data-rkey="back" title="返回"><span class="rm-ic">←</span><span class="rm-sub" data-rlabel="back"></span></button>
+                    <button class="rm-btn rm-circle rm-voice" type="button" title="语音键（固定按住说话）"><span class="rm-ic">🎤</span><span class="rm-sub">按住说话</span></button>
+                  </div>
+
+                  <div class="rm-row">
+                    <button class="rm-btn rm-circle" type="button" data-rkey="home" title="主页"><span class="rm-ic">⌂</span><span class="rm-sub" data-rlabel="home"></span></button>
+                    <button class="rm-btn rm-circle" type="button" data-rkey="mute" title="静音"><span class="rm-ic">🔇</span><span class="rm-sub" data-rlabel="mute"></span></button>
+                  </div>
+
+                  <div class="rm-row">
+                    <button class="rm-btn rm-pill rm-yt" type="button" data-rkey="youtube" title="YouTube"><span class="rm-ic">▶ YT</span><span class="rm-sub" data-rlabel="youtube"></span></button>
+                    <button class="rm-btn rm-pill rm-nf" type="button" data-rkey="netflix" title="Netflix"><span class="rm-ic">NETFLIX</span><span class="rm-sub" data-rlabel="netflix"></span></button>
+                  </div>
+
+                  <div class="rm-row">
+                    <button class="rm-btn rm-circle" type="button" data-rkey="power" title="电源"><span class="rm-ic">⏻</span><span class="rm-sub" data-rlabel="power"></span></button>
+                    <button class="rm-btn rm-circle" type="button" data-rkey="input" title="输入源"><span class="rm-ic">⇥</span><span class="rm-sub" data-rlabel="input"></span></button>
+                  </div>
+
+                  <div class="rm-logo">G · TV</div>
+                </div>
+
+                <div class="rm-rocker" title="机身右侧音量键">
+                  <button class="rm-btn rm-vol" type="button" data-rkey="volup" title="音量 +"><span class="rm-ic">＋</span><span class="rm-sub" data-rlabel="volup"></span></button>
+                  <button class="rm-btn rm-vol" type="button" data-rkey="voldown" title="音量 -"><span class="rm-ic">－</span><span class="rm-sub" data-rlabel="voldown"></span></button>
+                </div>
+              </div>
+            </div>
+            <div class="hint" style="text-align:center">蓝色 🎤 键固定为豆包实时语音输入；其余 14 个键均由 USBPcap 原生接管。</div>
+          </div>
+
+          <!-- 右侧：选中按键编辑 + 完整按键说明表 -->
+          <div>
+            <div class="card">
+              <div class="card-title">编辑按键：<span id="editKeyTitle" style="color:var(--accent-11)">OK 确认</span></div>
+              <div class="field">
+                <label for="editKeyInput">触发快捷键 / 动作</label>
+                <div class="row">
+                  <input type="text" id="editKeyInput" class="inline-input" spellcheck="false" placeholder="留空禁用（如 ENTER / CTRL+PAGEUP / SCROLL_UP / TEXT:继续）">
+                  <button class="btn primary" type="button" data-save>保存</button>
+                </div>
+                <div class="chip-row" id="quickChips">
+                  <button class="chip" type="button" data-fill="ENTER">ENTER 发送</button>
+                  <button class="chip" type="button" data-fill="ESC">ESC 停止</button>
+                  <button class="chip" type="button" data-fill="SCROLL_UP">滚屏↑</button>
+                  <button class="chip" type="button" data-fill="SCROLL_DOWN">滚屏↓</button>
+                  <button class="chip" type="button" data-fill="CTRL+PAGEUP">上一标签</button>
+                  <button class="chip" type="button" data-fill="CTRL+PAGEDOWN">下一标签</button>
+                  <button class="chip" type="button" data-fill="ALT+TAB">切窗口</button>
+                  <button class="chip" type="button" data-fill="CTRL+T">新标签</button>
+                  <button class="chip" type="button" data-fill="CTRL+R">刷新</button>
+                  <button class="chip" type="button" data-fill="CTRL+Z">撤销</button>
+                  <button class="chip" type="button" data-fill="TEXT:继续">打字:继续</button>
+                  <button class="chip" type="button" data-fill="">留空禁用</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-title">全部按键功能速查表</div>
+              <table class="guide-table">
+                <thead>
+                  <tr><th>遥控器按键</th><th>当前映射</th><th>说明</th></tr>
+                </thead>
+                <tbody id="keyGuideBody"></tbody>
+              </table>
+            </div>
           </div>
         </div>
       </section>
@@ -470,33 +643,142 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
   var networkDown = false;
   var PAGE_TITLES = { status: '状态', voice: '语音', keys: '按键', settings: '设置', log: '日志' };
   var KEY_DEFS = [
-    ['up','上 (Up)'], ['down','下 (Down)'], ['left','左 (Left)'], ['right','右 (Right)'],
-    ['ok','OK 确认'], ['back','返回 (Back)'], ['home','主页 (Home)'],
-    ['volup','音量 +'], ['voldown','音量 -'], ['mute','静音 (Mute)'],
-    ['youtube','YouTube'], ['netflix','Netflix'], ['power','电源 (Power)'], ['input','输入源 (Input)']
+    ['up','方向 上'], ['down','方向 下'], ['left','方向 左'], ['right','方向 右'],
+    ['ok','OK 确认'], ['back','返回'], ['home','主页'],
+    ['volup','侧边 音量 +'], ['voldown','侧边 音量 -'], ['mute','静音'],
+    ['youtube','YouTube'], ['netflix','Netflix'], ['power','电源'], ['input','输入源']
   ];
-  (function buildKeyGrid(){
-    var grid = document.getElementById('keyMapGrid');
-    if (!grid) return;
-    KEY_DEFS.forEach(function(item){
-      var wrap = document.createElement('div');
-      wrap.className = 'field';
-      wrap.style.marginTop = '0';
-      var lab = document.createElement('label');
-      lab.setAttribute('for', 'km_' + item[0]);
-      lab.textContent = item[1];
-      var inp = document.createElement('input');
-      inp.type = 'text';
-      inp.id = 'km_' + item[0];
-      inp.spellcheck = false;
-      inp.placeholder = '留空禁用（如 CTRL+C）';
-      inp.addEventListener('input', function(){ dirty = true; });
-      inp.addEventListener('change', function(){ dirty = true; });
-      wrap.appendChild(lab);
-      wrap.appendChild(inp);
-      grid.appendChild(wrap);
+  var PRESETS = {
+    web_ai: {
+      up:'SCROLL_UP', down:'SCROLL_DOWN', left:'CTRL+PAGEUP', right:'CTRL+PAGEDOWN',
+      ok:'ENTER', back:'ESC', home:'CTRL+T',
+      volup:'VOLUME_UP', voldown:'VOLUME_DOWN', mute:'VOLUME_MUTE',
+      youtube:'CTRL+R', netflix:'CTRL+Z', power:'F11', input:'ALT+TAB'
+    },
+    desktop: {
+      up:'UP', down:'DOWN', left:'LEFT', right:'RIGHT',
+      ok:'ENTER', back:'ESC', home:'WIN+D',
+      volup:'VOLUME_UP', voldown:'VOLUME_DOWN', mute:'VOLUME_MUTE',
+      youtube:'MEDIA_PLAY_PAUSE', netflix:'CTRL+W', power:'', input:'ALT+TAB'
+    },
+    coding: {
+      up:'SCROLL_UP', down:'SCROLL_DOWN', left:'CTRL+LBRACKET', right:'CTRL+RBRACKET',
+      ok:'ENTER', back:'ESC', home:'CTRL+N',
+      volup:'CTRL+EQUAL', voldown:'CTRL+MINUS', mute:'CTRL+B',
+      youtube:'ENTER', netflix:'ESC', power:'F11', input:'ALT+TAB'
+    }
+  };
+  var ACTION_LABELS = {
+    'SCROLL_UP': ['滚屏↑', '向上滚动页面（按住连续滚）'],
+    'SCROLL_DOWN': ['滚屏↓', '向下滚动页面（按住连续滚）'],
+    'CTRL+PAGEUP': ['上标签', '切换到上一个浏览器标签页'],
+    'CTRL+PAGEDOWN': ['下标签', '切换到下一个浏览器标签页'],
+    'ENTER': ['发送', '发送消息 / 确认提交'],
+    'ESC': ['停止', '停止生成 / 关闭弹窗 / 取消'],
+    'CTRL+T': ['新标签', '新建浏览器标签页'],
+    'CTRL+N': ['新对话', '新建对话 / 新窗口'],
+    'CTRL+R': ['刷新', '刷新当前网页'],
+    'CTRL+Z': ['撤销', '撤销上一步输入'],
+    'CTRL+W': ['关标签', '关闭当前标签页'],
+    'CTRL+B': ['侧边栏', '展开 / 收起侧边栏'],
+    'CTRL+EQUAL': ['放大', '增大网页/编辑器字号'],
+    'CTRL+MINUS': ['缩小', '减小网页/编辑器字号'],
+    'CTRL+LBRACKET': ['上一项', '切换到上一个任务/会话'],
+    'CTRL+RBRACKET': ['下一项', '切换到下一个任务/会话'],
+    'ALT+TAB': ['切窗口', '在 AGY / DSH / 应用窗口间切换'],
+    'WIN+D': ['桌面', '显示 / 隐藏桌面'],
+    'F11': ['全屏', '切换浏览器全屏模式'],
+    'VOLUME_UP': ['音量+', '调高系统音量'],
+    'VOLUME_DOWN': ['音量-', '调低系统音量'],
+    'VOLUME_MUTE': ['静音', '切换系统静音'],
+    'MEDIA_PLAY_PAUSE': ['播放', '媒体播放 / 暂停'],
+    'UP': ['上', '方向键 上'], 'DOWN': ['下', '方向键 下'],
+    'LEFT': ['左', '方向键 左'], 'RIGHT': ['右', '方向键 右']
+  };
+  function describeAction(spec){
+    var s = (spec || '').trim();
+    if (!s) return ['未映射', '留空（不触发动作）'];
+    if (/^text:/i.test(s)) {
+      var t = s.slice(5);
+      return ['字:' + t.slice(0,4), '直接输入文本「' + t + '」'];
+    }
+    var u = s.toUpperCase();
+    return ACTION_LABELS[u] || [s.slice(0,8), '发送快捷键 ' + u];
+  }
+  var keyMapState = Object.assign({}, PRESETS.web_ai);
+  var selectedKey = 'ok';
+
+  function keyTitle(id){
+    for (var i = 0; i < KEY_DEFS.length; i++) if (KEY_DEFS[i][0] === id) return KEY_DEFS[i][1];
+    return id;
+  }
+  function renderKeyVisuals(){
+    var activeKey = (S && S.active_key) ? S.active_key : '';
+    $$('[data-rkey]').forEach(function(btn){
+      var id = btn.getAttribute('data-rkey');
+      btn.classList.toggle('selected', id === selectedKey);
+      btn.classList.toggle('active', activeKey === id);
+      var lab = btn.querySelector('[data-rlabel]');
+      if (lab) lab.textContent = describeAction(keyMapState[id])[0];
     });
-  })();
+    var et = el('editKeyTitle');
+    if (et) et.textContent = keyTitle(selectedKey);
+    var ei = el('editKeyInput');
+    if (ei && document.activeElement !== ei) ei.value = keyMapState[selectedKey] || '';
+
+    var tbody = el('keyGuideBody');
+    if (tbody) {
+      var rows = '<tr style="cursor:default"><td><b>🎤 语音键</b></td><td><code>按住说话</code></td><td>豆包实时语音识别上屏 + 松手二次润色</td></tr>';
+      KEY_DEFS.forEach(function(item){
+        var id = item[0], name = item[1];
+        var spec = (keyMapState[id] || '').trim();
+        var desc = describeAction(spec)[1];
+        var cls = id === selectedKey ? ' class="is-sel"' : '';
+        var code = spec ? ('<code>' + spec.replace(/</g,'&lt;') + '</code>') : '<span style="color:var(--muted-2)">未映射</span>';
+        rows += '<tr data-gkey="' + id + '"' + cls + '><td><b>' + name + '</b></td><td>' + code + '</td><td>' + desc.replace(/</g,'&lt;') + '</td></tr>';
+      });
+      tbody.innerHTML = rows;
+      $$('[data-gkey]').forEach(function(tr){
+        tr.addEventListener('click', function(){ selectRemoteKey(tr.getAttribute('data-gkey')); });
+      });
+    }
+  }
+  function selectRemoteKey(id){
+    selectedKey = id;
+    var ei = el('editKeyInput');
+    if (ei) ei.value = keyMapState[id] || '';
+    renderKeyVisuals();
+  }
+  $$('[data-rkey]').forEach(function(btn){
+    btn.addEventListener('click', function(){ selectRemoteKey(btn.getAttribute('data-rkey')); });
+  });
+  var editInp = document.getElementById('editKeyInput');
+  if (editInp) {
+    editInp.addEventListener('input', function(){
+      keyMapState[selectedKey] = editInp.value.trim();
+      dirty = true;
+      renderKeyVisuals();
+    });
+  }
+  $$('[data-fill]').forEach(function(btn){
+    btn.addEventListener('click', function(){
+      var val = btn.getAttribute('data-fill') || '';
+      keyMapState[selectedKey] = val;
+      if (editInp) editInp.value = val;
+      dirty = true;
+      renderKeyVisuals();
+    });
+  });
+  $$('[data-preset]').forEach(function(btn){
+    btn.addEventListener('click', function(){
+      var p = PRESETS[btn.getAttribute('data-preset')];
+      if (!p) return;
+      keyMapState = Object.assign({}, p);
+      dirty = true;
+      renderKeyVisuals();
+      toast('已套用预设，点击「保存按键映射」生效');
+    });
+  });
 
   /* ---------- 主题 ---------- */
   function applyTheme(theme){
@@ -559,8 +841,7 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
     if (!isFinite(gain)) gain = 4;
     var key_map = {};
     KEY_DEFS.forEach(function(item){
-      var node = el('km_' + item[0]);
-      if (node) key_map[item[0]] = node.value.trim();
+      key_map[item[0]] = (keyMapState[item[0]] || '').trim();
     });
     return {
       remote_addr: el('remote_addr').value.trim(),
@@ -592,9 +873,9 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
     el('keys_enabled').checked = c.keys_enabled !== false;
     var km = c.key_map || {};
     KEY_DEFS.forEach(function(item){
-      var node = el('km_' + item[0]);
-      if (node) node.value = (km[item[0]] != null) ? km[item[0]] : '';
+      keyMapState[item[0]] = (km[item[0]] != null) ? km[item[0]] : '';
     });
+    renderKeyVisuals();
   }
   CONFIG_IDS.forEach(function(id){
     var node = el(id);
@@ -729,6 +1010,7 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
     $('#aboutLog').textContent = S.log_path || '—';
 
     syncForm();
+    renderKeyVisuals();
     renderLogs();
   }
 

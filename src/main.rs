@@ -9,7 +9,7 @@
 //! 松开：
 //!   FinishSession → 最终识别文本 → 豆包「二次纠错 / 智能文字整理」→ 替换成最终版。
 //!
-//! 带本地网页控制台（127.0.0.1:8787，风格移植自原 Python 版控制台）。
+//! 带本地网页控制台（127.0.0.1:18787，风格移植自原 Python 版控制台）。
 //! 常驻内存小、无 Python 运行时、无虚拟声卡依赖、无按键注入依赖。
 
 mod audio;
@@ -455,6 +455,7 @@ fn run_daemon(silent: bool) {
     let mut last_audio_at: Option<Instant> = None;
     let mut empty_restarts: u32 = 0;
     let mut pending: Option<PendingPress> = None;
+    let mut held_scroll: Option<(&'static str, String, Instant)> = None;
     let mut remote_dead = false;
     let mut running = true;
 
@@ -595,7 +596,10 @@ fn run_daemon(silent: bool) {
                 }
                 keys::KeyEvent::Down(key_id) => {
                     if let Some(c) = &console {
-                        c.update(|s| s.last_key = key_id.to_string());
+                        c.update(|s| {
+                            s.last_key = key_id.to_string();
+                            s.active_key = key_id.to_string();
+                        });
                     }
                     if !cfg.keys_enabled {
                         continue;
@@ -609,13 +613,40 @@ fn run_daemon(silent: bool) {
                         logging::info(&format!("按键：{key_id}（未映射）"));
                     } else {
                         let ok = keys::trigger_action(spec);
+                        if keys::is_scroll_action(spec) {
+                            // 首次延迟 220ms 后进入连续滚屏，轻点只滚一格、按住不放丝滑连滚
+                            held_scroll = Some((
+                                key_id,
+                                spec.to_string(),
+                                Instant::now() + Duration::from_millis(220),
+                            ));
+                        }
                         logging::info(&format!(
                             "按键：{key_id} → {spec}{}",
                             if ok { "" } else { "（发送失败）" }
                         ));
                     }
                 }
-                keys::KeyEvent::Up(_key_id) => {}
+                keys::KeyEvent::Up(key_id) => {
+                    if let Some(c) = &console {
+                        c.update(|s| {
+                            if s.active_key == key_id {
+                                s.active_key.clear();
+                            }
+                        });
+                    }
+                    if held_scroll.as_ref().map(|(k, _, _)| *k == key_id).unwrap_or(false) {
+                        held_scroll = None;
+                    }
+                }
+            }
+        }
+
+        // ---- 按住不放连续滚屏（SCROLL_UP / SCROLL_DOWN）----
+        if let Some((_, ref spec, ref mut next_at)) = held_scroll {
+            if cfg.keys_enabled && Instant::now() >= *next_at {
+                let _ = keys::trigger_action(spec);
+                *next_at = Instant::now() + Duration::from_millis(75);
             }
         }
 

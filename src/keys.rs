@@ -59,6 +59,7 @@ impl Drop for KeysHandle {
 }
 
 /// 遥控器 14 个可映射按键的顺序与中文名（供配置默认值与网页控制台使用）。
+#[allow(dead_code)]
 pub const ALL_KEYS: &[(&str, &str)] = &[
     ("up", "上"),
     ("down", "下"),
@@ -77,20 +78,21 @@ pub const ALL_KEYS: &[(&str, &str)] = &[
 ];
 
 pub fn default_key_map() -> BTreeMap<String, String> {
+    // 默认面向网页版 AGY / DSH 的高频操控方案
     let pairs = [
-        ("up", "UP"),
-        ("down", "DOWN"),
-        ("left", "LEFT"),
-        ("right", "RIGHT"),
+        ("up", "SCROLL_UP"),
+        ("down", "SCROLL_DOWN"),
+        ("left", "CTRL+PAGEUP"),
+        ("right", "CTRL+PAGEDOWN"),
         ("ok", "ENTER"),
         ("back", "ESC"),
-        ("home", "WIN+D"),
+        ("home", "CTRL+T"),
         ("volup", "VOLUME_UP"),
         ("voldown", "VOLUME_DOWN"),
         ("mute", "VOLUME_MUTE"),
-        ("youtube", "MEDIA_PLAY_PAUSE"),
-        ("netflix", "CTRL+W"),
-        ("power", ""),
+        ("youtube", "CTRL+R"),
+        ("netflix", "CTRL+Z"),
+        ("power", "F11"),
         ("input", "ALT+TAB"),
     ];
     pairs
@@ -563,11 +565,22 @@ fn wheel_ev(delta: i32) -> INPUT {
     }
 }
 
-/// 解析动作字符串（如 `"CTRL+C"`、`"ALT+TAB"`、`"VOLUME_UP"`、`"SCROLL_DOWN"`）并触发一次动作。
+pub fn is_scroll_action(spec: &str) -> bool {
+    let u = spec.trim().to_ascii_uppercase();
+    u == "SCROLL_UP" || u == "SCROLL_DOWN"
+}
+
+/// 解析动作字符串（如 `"CTRL+C"`、`"ALT+TAB"`、`"VOLUME_UP"`、`"SCROLL_DOWN"`、`"TEXT:继续"`）并触发一次动作。
 pub fn trigger_action(spec: &str) -> bool {
     let s = spec.trim();
     if s.is_empty() {
         return false;
+    }
+    if let Some(rest) = s.strip_prefix("TEXT:").or_else(|| s.strip_prefix("text:")) {
+        if rest.is_empty() {
+            return false;
+        }
+        return crate::input::type_text(rest);
     }
     match s.to_ascii_uppercase().as_str() {
         "SCROLL_UP" => {

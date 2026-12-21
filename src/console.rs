@@ -1,4 +1,4 @@
-//! 本地网页控制台：`http://127.0.0.1:8787`（端口被占用时顺延到 8788…）。
+//! 本地网页控制台：`http://127.0.0.1:18787`（端口被占用时顺延到 18788…）。
 //!
 //! 只监听回环地址，风格沿用原 Python 版 vibe-mote 的网页控制台（Radix 配色 + 侧边栏 +
 //! 卡片式布局）；接口只开放本程序实际拥有的能力：状态、语音设置、悬浮标志与日志。
@@ -18,7 +18,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const WEB_HTML: &str = include_str!("../web/index.html");
-const BASE_PORT: u16 = 8787;
+const BASE_PORT: u16 = 18787;
 const MAX_PORT_TRIES: u16 = 16;
 const MAX_BODY: usize = 64 * 1024;
 const HEADER_LIMIT: usize = 64 * 1024;
@@ -32,6 +32,7 @@ pub struct Snapshot {
     pub keys_ready: bool,
     pub keys_msg: String,
     pub last_key: String,
+    pub active_key: String,
     /// idle | listening | polishing | error
     pub phase: String,
     pub partial: String,
@@ -66,7 +67,7 @@ impl Console {
         let (listener, port) = match bound {
             Some(x) => x,
             None => {
-                logging::info("网页控制台：8787-8802 端口全部被占用，控制台未启动");
+                logging::info("网页控制台：18787-18802 端口全部被占用，控制台未启动");
                 return None;
             }
         };
@@ -77,6 +78,7 @@ impl Console {
             keys_ready: false,
             keys_msg: String::new(),
             last_key: String::new(),
+            active_key: String::new(),
             phase: "idle".into(),
             partial: String::new(),
             last_text: String::new(),
@@ -316,6 +318,7 @@ fn handle_connection(
                 "keys_ready": snap.keys_ready,
                 "keys_msg": snap.keys_msg,
                 "last_key": snap.last_key,
+                "active_key": snap.active_key,
                 "phase": snap.phase,
                 "partial": snap.partial,
                 "last_text": snap.last_text,
