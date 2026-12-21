@@ -11,6 +11,7 @@ use crate::remote;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -21,6 +22,7 @@ const BASE_PORT: u16 = 8787;
 const MAX_PORT_TRIES: u16 = 16;
 const MAX_BODY: usize = 64 * 1024;
 const HEADER_LIMIT: usize = 64 * 1024;
+const MAX_CONCURRENT_CONNS: usize = 32;
 
 /// 主线程定期更新、网页控制台轮询读取的快照。
 #[derive(Clone)]
@@ -80,19 +82,31 @@ impl Console {
             config: cfg.clone(),
         }));
         let st = Arc::clone(&state);
+        let active_conns = Arc::new(AtomicUsize::new(0));
         let spawn = thread::Builder::new()
             .name("console-http".into())
             .spawn(move || {
                 for incoming in listener.incoming() {
                     match incoming {
                         Ok(stream) => {
+                            if active_conns.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_CONNS {
+                                active_conns.fetch_sub(1, Ordering::AcqRel);
+                                drop(stream);
+                                continue;
+                            }
                             let st2 = Arc::clone(&st);
                             let tx2 = tx.clone();
-                            let _ = thread::Builder::new()
+                            let cnt = Arc::clone(&active_conns);
+                            if thread::Builder::new()
                                 .name("console-conn".into())
                                 .spawn(move || {
                                     let _ = handle_connection(stream, &st2, &tx2, port);
-                                });
+                                    cnt.fetch_sub(1, Ordering::AcqRel);
+                                })
+                                .is_err()
+                            {
+                                active_conns.fetch_sub(1, Ordering::AcqRel);
+                            }
                         }
                         Err(_) => thread::sleep(Duration::from_millis(50)),
                     }
