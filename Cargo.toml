@@ -1,6 +1,6 @@
 [package]
 name = "vibe-mote-rs"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Lightweight Windows client: Google TV remote voice -> Doubao ASR streaming -> polished text, with a floating mic indicator."
 license = "MIT"
