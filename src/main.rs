@@ -32,7 +32,9 @@ use std::time::{Duration, Instant};
 use audio::AudioPipeline;
 use config::Config;
 use console::Console;
-use doubao::{DoubaoClient, StreamOptions, StreamResult, StreamSession};
+use doubao::{
+    ChatTurn, DoubaoClient, StreamOptions, StreamResult, StreamSession, DEFAULT_BUILTIN_HOTWORDS,
+};
 use input::{StreamingTyper, TyperWorker};
 use overlay::{Overlay, OverlayState, TrayStatus, UiEvent};
 
@@ -213,12 +215,41 @@ fn demo_type() {
     std::thread::sleep(Duration::from_millis(150));
 }
 
-fn stream_opts(cfg: &Config) -> StreamOptions {
+/// 历史上下文最多保留最近 20 条（与豆包输入法 AsrContext 一致）
+const MAX_CHAT_HISTORY: usize = 20;
+
+fn effective_hotwords(cfg: &Config) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for w in &cfg.hotwords {
+        let t = w.trim();
+        if !t.is_empty() && seen.insert(t.to_ascii_lowercase()) {
+            out.push(t.to_string());
+        }
+    }
+    if cfg.builtin_hotwords {
+        for &w in DEFAULT_BUILTIN_HOTWORDS {
+            if seen.insert(w.to_ascii_lowercase()) {
+                out.push(w.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn stream_opts(cfg: &Config, history: &VecDeque<ChatTurn>) -> StreamOptions {
+    let chat_history = if cfg.context_history {
+        history.iter().cloned().collect()
+    } else {
+        Vec::new()
+    };
     StreamOptions {
         organize: cfg.organize,
         space_cn_en_nb: cfg.space_cn_en_nb,
         space_newline: cfg.space_newline,
         app_name: cfg.app_name.clone(),
+        chat_history,
+        hotwords: effective_hotwords(cfg),
         timeout: Duration::from_secs(130),
         connect_timeout: Duration::from_secs(12),
     }
@@ -227,6 +258,7 @@ fn stream_opts(cfg: &Config) -> StreamOptions {
 fn start_session(
     client: &Arc<DoubaoClient>,
     cfg: &Config,
+    history: &VecDeque<ChatTurn>,
     app_tx: &mpsc::Sender<AppEvent>,
     gen: u64,
 ) -> Arc<StreamSession> {
@@ -242,17 +274,18 @@ fn start_session(
     let on_done: doubao::DoneFn = Arc::new(move |result: StreamResult| {
         let _ = txd.send(AppEvent::Asr(AsrEvent::Done { gen, result }));
     });
-    client.open_stream(stream_opts(cfg), Some(on_partial), on_done)
+    client.open_stream(stream_opts(cfg, history), Some(on_partial), on_done)
 }
 
 fn launch_session(
     client: &Arc<DoubaoClient>,
     cfg: &Config,
+    history: &VecDeque<ChatTurn>,
     app_tx: &mpsc::Sender<AppEvent>,
     gen: u64,
     chunks: impl IntoIterator<Item = Vec<u8>>,
 ) -> Arc<StreamSession> {
-    let sess = start_session(client, cfg, app_tx, gen);
+    let sess = start_session(client, cfg, history, app_tx, gen);
     for c in chunks {
         sess.feed(&c);
     }
@@ -516,6 +549,7 @@ fn run_daemon(silent: bool) {
 
     let mut pipeline = AudioPipeline::new(cfg.gain, cfg.agc);
     let mut pre_roll: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut chat_history: VecDeque<ChatTurn> = VecDeque::new();
     let mut last_partial_sent = String::new();
     let mut active = false;
     let mut current: Option<Arc<StreamSession>> = None;
@@ -538,6 +572,7 @@ fn run_daemon(silent: bool) {
                             keys_handle: &mut Option<Arc<keys::KeysHandle>>,
                             pipeline: &mut AudioPipeline,
                             pre_roll: &mut VecDeque<Vec<u8>>,
+                            chat_history: &mut VecDeque<ChatTurn>,
                             last_partial_sent: &mut String,
                             active: &mut bool,
                             current: &mut Option<Arc<StreamSession>>,
@@ -825,7 +860,7 @@ fn run_daemon(silent: bool) {
                         last_partial_sent.clear();
                         typer_worker.reset(new_gen);
                         let chunks: Vec<Vec<u8>> = pre_roll.drain(..).collect();
-                        let sess = launch_session(&client, cfg, &app_tx, new_gen, chunks);
+                        let sess = launch_session(&client, cfg, chat_history, &app_tx, new_gen, chunks);
                         *current = Some(sess);
                         *active = true;
                         *listen_started_at = Some(Instant::now());
@@ -838,6 +873,18 @@ fn run_daemon(silent: bool) {
                             *empty_restarts
                         ));
                     } else {
+                        if had_text {
+                            let final_t = result.final_text.trim().to_string();
+                            if !final_t.is_empty() {
+                                while chat_history.len() >= MAX_CHAT_HISTORY {
+                                    chat_history.pop_front();
+                                }
+                                chat_history.push_back(ChatTurn {
+                                    text: final_t,
+                                    time_ms: doubao::now_ms(),
+                                });
+                            }
+                        }
                         handle_done(
                             gen,
                             result,
@@ -855,7 +902,8 @@ fn run_daemon(silent: bool) {
                             last_partial_sent.clear();
                             typer_worker.reset(new_gen);
                             let chunks: Vec<Vec<u8>> = pre_roll.drain(..).collect();
-                            let sess = launch_session(&client, cfg, &app_tx, new_gen, chunks);
+                            let sess =
+                                launch_session(&client, cfg, chat_history, &app_tx, new_gen, chunks);
                             *current = Some(sess);
                             *active = true;
                             *listen_started_at = Some(Instant::now());
@@ -934,7 +982,8 @@ fn run_daemon(silent: bool) {
                             last_partial_sent.clear();
                             typer_worker.reset(gen);
                             let chunks: Vec<Vec<u8>> = pre_roll.drain(..).collect();
-                            let sess = launch_session(&client, cfg, &app_tx, gen, chunks);
+                            let sess =
+                                launch_session(&client, cfg, chat_history, &app_tx, gen, chunks);
                             *current = Some(sess);
                             *active = true;
                             *listen_started_at = Some(Instant::now());
@@ -1167,7 +1216,7 @@ fn run_daemon(silent: bool) {
                 let gen = current_gen;
                 last_partial_sent.clear();
                 typer_worker.reset(gen);
-                let sess = launch_session(&client, &cfg, &app_tx, gen, p.audio);
+                let sess = launch_session(&client, &cfg, &chat_history, &app_tx, gen, p.audio);
                 current = Some(sess);
                 if p.released {
                     // 排队段在启动前就已松开：只收尾缓存的音频，不要把当前 pipeline 残余串进去
@@ -1288,6 +1337,7 @@ fn run_daemon(silent: bool) {
                 &mut keys_handle,
                 &mut pipeline,
                 &mut pre_roll,
+                &mut chat_history,
                 &mut last_partial_sent,
                 &mut active,
                 &mut current,
@@ -1315,6 +1365,7 @@ fn run_daemon(silent: bool) {
                     &mut keys_handle,
                     &mut pipeline,
                     &mut pre_roll,
+                    &mut chat_history,
                     &mut last_partial_sent,
                     &mut active,
                     &mut current,
