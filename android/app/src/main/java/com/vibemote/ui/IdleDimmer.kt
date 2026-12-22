@@ -32,9 +32,13 @@ class IdleDimmer(
     private var keepAwake = true
     private var dimEnabled = true
     private var dimmed = false
+    private var paused = false
     private var lastBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
 
     private val dimRunnable = Runnable { enterDim() }
+
+    val isDimmed: Boolean
+        get() = dimmed
 
     init {
         overlay.visibility = View.GONE
@@ -60,6 +64,20 @@ class IdleDimmer(
         if (!dimEnabled && dimmed) wake() else reschedule()
     }
 
+    /**
+     * 任意弹出 Sheet / 对话框打开期间暂停暗屏计时（它们位于独立 Window，
+     * Activity 收不到触摸事件，若不暂停会在用户配对输入时把界面压暗）。
+     */
+    fun setPaused(paused: Boolean) {
+        this.paused = paused
+        if (paused) {
+            handler.removeCallbacks(dimRunnable)
+            if (dimmed) wake()
+        } else {
+            reschedule()
+        }
+    }
+
     fun setStatus(text: String) {
         overlay.status = text
         if (dimmed) overlay.invalidate()
@@ -67,7 +85,7 @@ class IdleDimmer(
 
     /** 任意用户交互：暗屏态瞬醒，否则重新计时 60 秒。 */
     fun onUserInteraction() {
-        if (dimmed) wake() else reschedule()
+        if (dimmed) wake() else if (!paused) reschedule()
     }
 
     fun wake() {
@@ -91,13 +109,13 @@ class IdleDimmer(
 
     private fun reschedule() {
         handler.removeCallbacks(dimRunnable)
-        if (dimEnabled) {
+        if (!paused && dimEnabled) {
             handler.postDelayed(dimRunnable, DIM_TIMEOUT_MS)
         }
     }
 
     private fun enterDim() {
-        if (!dimEnabled || dimmed) return
+        if (paused || !dimEnabled || dimmed) return
         dimmed = true
         val attrs = activity.window.attributes
         lastBrightness = attrs.screenBrightness

@@ -11,7 +11,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 16 kHz 单声道 PCM16 实时录音：优先 `VOICE_RECOGNITION` 音源，失败自动降级 `MIC`。
  * 每次读满 640B（20 ms）即送 `RustCore.nativeFeedPcm16`，并回传当前 RMS 电平给波形。
  */
-class MicStreamer(private val onLevel: (Float) -> Unit) {
+class MicStreamer(
+    private val onLevel: (Float) -> Unit,
+    private val onError: (String) -> Unit = {}
+) {
     companion object {
         const val SAMPLE_RATE = 16000
         private const val CHUNK_BYTES = 640
@@ -54,6 +57,7 @@ class MicStreamer(private val onLevel: (Float) -> Unit) {
                 ?: createRecord(MediaRecorder.AudioSource.MIC)
             if (rec == null) {
                 running.set(false)
+                onError("麦克风初始化失败（可能被其他应用占用或系统限制）")
                 return@Thread
             }
             record = rec
@@ -64,7 +68,15 @@ class MicStreamer(private val onLevel: (Float) -> Unit) {
                     var read = 0
                     while (read < CHUNK_BYTES && running.get()) {
                         val n = rec.read(buf, read, CHUNK_BYTES - read)
-                        if (n <= 0) break
+                        if (n < 0) {
+                            running.set(false)
+                            onError("麦克风读取失败（错误码 $n）")
+                            break
+                        }
+                        if (n == 0) {
+                            Thread.sleep(2)
+                            break
+                        }
                         read += n
                     }
                     if (read > 0) {
