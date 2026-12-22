@@ -20,7 +20,9 @@ use std::time::Duration;
 use vibemote_core::presets::MacroStep;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -709,6 +711,91 @@ pub fn trigger_action(spec: &str) -> bool {
     }
 }
 
+fn clamp_mouse_step(dx: i32, dy: i32) -> (i32, i32) {
+    (dx.clamp(-127, 127), dy.clamp(-127, 127))
+}
+
+fn mouse_move_input(dx: i32, dy: i32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_MOVE,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn mouse_button_input(button: &str, down: bool) -> Option<INPUT> {
+    let flags = match (button.trim().to_ascii_lowercase().as_str(), down) {
+        ("left", true) => MOUSEEVENTF_LEFTDOWN,
+        ("left", false) => MOUSEEVENTF_LEFTUP,
+        ("right", true) => MOUSEEVENTF_RIGHTDOWN,
+        ("right", false) => MOUSEEVENTF_RIGHTUP,
+        ("middle", true) => MOUSEEVENTF_MIDDLEDOWN,
+        ("middle", false) => MOUSEEVENTF_MIDDLEUP,
+        _ => return None,
+    };
+    Some(INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    })
+}
+
+/// 发送相对鼠标位移（`SendInput` + `MOUSEEVENTF_MOVE`），单次步幅限制在 ±127 px 内。
+pub fn trigger_mouse_move(dx: i32, dy: i32) -> bool {
+    let (dx, dy) = clamp_mouse_step(dx, dy);
+    if dx == 0 && dy == 0 {
+        return true;
+    }
+    let items = [mouse_move_input(dx, dy)];
+    unsafe { SendInput(&items, std::mem::size_of::<INPUT>() as i32) == 1 }
+}
+
+/// 鼠标按键按下 / 释放（支持 left / right / middle，用于拖拽与按住）。
+pub fn trigger_mouse_button(button: &str, down: bool) -> bool {
+    let Some(ev) = mouse_button_input(button, down) else {
+        return false;
+    };
+    let items = [ev];
+    unsafe { SendInput(&items, std::mem::size_of::<INPUT>() as i32) == 1 }
+}
+
+/// 鼠标单击 / 双击（按下 + 释放；double 时两轮间隔 40ms）。
+pub fn trigger_mouse_click(button: &str, double: bool) -> bool {
+    let (Some(down), Some(up)) = (
+        mouse_button_input(button, true),
+        mouse_button_input(button, false),
+    ) else {
+        return false;
+    };
+    let steps = if double { 2 } else { 1 };
+    let mut ok = true;
+    for i in 0..steps {
+        let items = [down, up];
+        let sent = unsafe { SendInput(&items, std::mem::size_of::<INPUT>() as i32) };
+        ok = ok && sent == items.len() as u32;
+        if i + 1 < steps {
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+    ok
+}
+
 /// 按滚轮格数发送鼠标滚轮事件（正数向上、负数向下）。
 pub fn trigger_scroll_delta(delta: i32) -> bool {
     let d = delta.clamp(-20, 20);
@@ -893,5 +980,19 @@ mod tests {
         assert_eq!(vk_of("\\"), Some(0xDC));
         assert_eq!(vk_of("CTRL+`"), None);
         assert!(trigger_scroll_delta(0));
+    }
+
+    #[test]
+    fn mouse_button_names_and_steps_are_safe() {
+        assert!(mouse_button_input("LEFT", true).is_some());
+        assert!(mouse_button_input("right", false).is_some());
+        assert!(mouse_button_input("middle", true).is_some());
+        assert!(mouse_button_input("", true).is_none());
+        assert!(mouse_button_input("back", false).is_none());
+        assert_eq!(clamp_mouse_step(500, -500), (127, -127));
+        assert_eq!(clamp_mouse_step(-3, 4), (-3, 4));
+        assert!(trigger_mouse_move(0, 0));
+        assert!(trigger_mouse_button("nope", true) == false);
+        assert!(trigger_mouse_click("nope", true) == false);
     }
 }

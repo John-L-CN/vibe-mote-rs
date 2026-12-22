@@ -4,10 +4,12 @@ import android.graphics.Typeface
 import android.util.TypedValue
 import android.view.ViewGroup
 import android.widget.LinearLayout
+import android.widget.SeekBar
 import android.widget.TextView
 import com.vibemote.transport.ConnectionPrefs
+import kotlin.math.roundToInt
 
-/** 设置 Sheet：双主题、常亮 / 防烧屏暗屏、语音操作方式、连接信息与版本。 */
+/** 设置 Sheet：双主题、常亮 / 防烧屏暗屏、语音操作方式、触控 / 滚轮 / Agent 提醒与版本。 */
 class SettingsSheet(
     private val activity: MainActivity,
     private val palette: Palette,
@@ -19,7 +21,17 @@ class SettingsSheet(
     private val onThemeChanged: (Boolean) -> Unit,
     private val onKeepScreenOnChanged: (Boolean) -> Unit,
     private val onIdleDimChanged: (Boolean) -> Unit,
-    private val onVoiceModeChanged: (String) -> Unit
+    private val onVoiceModeChanged: (String) -> Unit,
+    private val naturalScroll: Boolean = true,
+    private val scrollSensitivity: Float = 1.0f,
+    private val cursorSpeed: Float = 1.2f,
+    private val showSideScrollStrip: Boolean = true,
+    private val agentAttentionWake: Boolean = true,
+    private val onNaturalScrollChanged: (Boolean) -> Unit = {},
+    private val onScrollSensitivityChanged: (Float) -> Unit = {},
+    private val onCursorSpeedChanged: (Float) -> Unit = {},
+    private val onShowSideScrollStripChanged: (Boolean) -> Unit = {},
+    private val onAgentAttentionWakeChanged: (Boolean) -> Unit = {}
 ) {
     private val host = createBottomSheet(activity, palette, 0.82f)
 
@@ -104,13 +116,73 @@ class SettingsSheet(
         }
 
         host.container.addView(
+            sheetLabel(ctx, palette, "触控与滚轮"),
+            LinearLayout.LayoutParams(lp).apply { topMargin = ctx.dpInt(14f) }
+        )
+        host.container.addView(
+            sheetSwitch(ctx, palette, "自然滚动（手指上滑 = 内容向上）", naturalScroll) {
+                onNaturalScrollChanged(it)
+            },
+            LinearLayout.LayoutParams(lp).apply { topMargin = ctx.dpInt(4f) }
+        )
+        fun sliderRow(title: String, value: Float, min: Float, max: Float, step: Float, onChange: (Float) -> Unit) {
+            val box = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(ctx.dpInt(13f), ctx.dpInt(8f), ctx.dpInt(13f), ctx.dpInt(4f))
+                background = ctx.roundedBg(palette.surfaceElevated, 14f, palette.stroke)
+            }
+            val label = TextView(ctx).apply {
+                text = "$title  %.1f".format(value)
+                setTextColor(palette.textPrimary)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            }
+            val sb = SeekBar(ctx).apply {
+                this.max = ((max - min) / step).roundToInt().coerceAtLeast(1)
+                progress = (((value - min) / step).roundToInt()).coerceIn(0, this.max)
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                        if (fromUser) label.text = "$title  %.1f".format(min + progress * step)
+                    }
+                    override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                    override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                        val current = seekBar?.progress ?: return
+                        onChange(min + current * step)
+                    }
+                })
+            }
+            box.addView(label)
+            box.addView(sb)
+            host.container.addView(box, LinearLayout.LayoutParams(lp).apply { topMargin = ctx.dpInt(6f) })
+        }
+        sliderRow("滚轮灵敏度", scrollSensitivity, 0.5f, 2.5f, 0.1f, onScrollSensitivityChanged)
+        sliderRow("光标速度", cursorSpeed, 0.5f, 3.0f, 0.1f, onCursorSpeedChanged)
+        host.container.addView(
+            sheetSwitch(ctx, palette, "指令 / 工具页显示右侧滚动条", showSideScrollStrip) {
+                onShowSideScrollStripChanged(it)
+            },
+            LinearLayout.LayoutParams(lp).apply { topMargin = ctx.dpInt(6f) }
+        )
+
+        host.container.addView(
+            sheetLabel(ctx, palette, "Agent 提醒"),
+            LinearLayout.LayoutParams(lp).apply { topMargin = ctx.dpInt(14f) }
+        )
+        host.container.addView(
+            sheetSwitch(ctx, palette, "等待确认时轻震并唤醒防烧屏暗屏 5 秒", agentAttentionWake) {
+                onAgentAttentionWakeChanged(it)
+            },
+            LinearLayout.LayoutParams(lp).apply { topMargin = ctx.dpInt(4f) }
+        )
+
+        host.container.addView(
             sheetLabel(ctx, palette, "连接与版本"),
             LinearLayout.LayoutParams(lp).apply { topMargin = ctx.dpInt(14f) }
         )
         host.container.addView(
             sheetHint(
                 ctx, palette,
-                "当前模式：$connectedModeText\nApp v${com.vibemote.BuildConfig.VERSION_NAME} · Rust 核心 vibemote-core 0.3.0\ntoken：${if (ConnectionPrefs.token(ctx).isNotEmpty()) "已保存（下次免配对码）" else "未保存"}"
+                "当前模式：$connectedModeText\nApp v${com.vibemote.BuildConfig.VERSION_NAME} · Rust 核心 vibemote-core 0.4.0\ntoken：${if (ConnectionPrefs.token(ctx).isNotEmpty()) "已保存（下次免配对码）" else "未保存"}"
             ),
             LinearLayout.LayoutParams(lp).apply { topMargin = ctx.dpInt(4f) }
         )

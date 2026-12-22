@@ -1,6 +1,8 @@
 package com.vibemote.ui
 
 import android.Manifest
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ClipData
@@ -9,9 +11,15 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -20,12 +28,15 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.annotation.RequiresApi
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -48,6 +59,7 @@ import org.json.JSONObject
 class MainActivity : AppCompatActivity(), RustCallback {
     companion object {
         private const val REQ_AUDIO = 101
+
         private const val REQ_BT = 102
         private const val PREFS = "vibemote_settings"
     }
@@ -58,6 +70,30 @@ class MainActivity : AppCompatActivity(), RustCallback {
     private var keepScreenOn = true
     private var idleDimEnabled = true
     private var voiceMode = "hold"
+
+    // ---- v0.4.0 触控 / 滚轮 / Agent 偏好 ----
+    private var naturalScroll = true
+    private var scrollSensitivity = 1.0f
+    private var cursorSpeed = 1.2f
+    private var showSideScrollStrip = true
+    private var agentAttentionWake = true
+
+    private data class AgentQuickActionUi(
+        val label: String,
+        val spec: String,
+        val tone: String
+    )
+
+    private data class AgentStatusUi(
+        val agent: String,
+        val state: String,
+        val title: String,
+        val summary: String,
+        val tool: String,
+        val needsAttention: Boolean,
+        val quickActions: List<AgentQuickActionUi>,
+        val updatedAtMs: Long
+    )
 
     // ---- 视图 ----
     private lateinit var statusDot: View
@@ -73,6 +109,19 @@ class MainActivity : AppCompatActivity(), RustCallback {
     private lateinit var fixedRow: LinearLayout
     private lateinit var voiceDeck: VoiceDeckView
     private lateinit var scrollStrip: ScrollStripView
+    private lateinit var viewSegment: SegmentedPillView
+    private lateinit var centerHost: FrameLayout
+    private lateinit var utilityPanel: UtilityPanelView
+    private lateinit var trackpad: TrackpadView
+    private lateinit var agentDot: View
+    private lateinit var agentStateBadge: TextView
+    private lateinit var agentTitle: TextView
+    private lateinit var agentToolChip: TextView
+    private lateinit var agentSummary: TextView
+    private lateinit var agentQuickRow: LinearLayout
+    private lateinit var agentHeader: LinearLayout
+    private lateinit var agentSummaryRow: LinearLayout
+    private var currentTab = 0
     private var adapter: ActionCardAdapter? = null
     private var idleDimmer: IdleDimmer? = null
 
@@ -96,6 +145,14 @@ class MainActivity : AppCompatActivity(), RustCallback {
     private var pendingBtAddress: String? = null
     private var serviceStarted = false
 
+    // ---- Agent 状态卡 ----
+    private var agentStatus: AgentStatusUi? = null
+    private var lastAgentAttentionSig = ""
+    private var voiceFinishedAt = 0L
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var voiceReturnRunnable: Runnable? = null
+    private var agentPulse: ObjectAnimator? = null
+
     private var transport: RemoteTransport? = null
     private var wifiTransport: WifiUsbTransport? = null
     private var btTransport: BtHidTransport? = null
@@ -106,6 +163,11 @@ class MainActivity : AppCompatActivity(), RustCallback {
         keepScreenOn = prefs.getBoolean("keep_screen_on", true)
         idleDimEnabled = prefs.getBoolean("idle_dim", true)
         voiceMode = prefs.getString("voice_mode", "hold") ?: "hold"
+        naturalScroll = ConnectionPrefs.naturalScroll(this)
+        scrollSensitivity = ConnectionPrefs.scrollSensitivity(this)
+        cursorSpeed = ConnectionPrefs.cursorSpeed(this)
+        showSideScrollStrip = ConnectionPrefs.showSideScrollStrip(this)
+        agentAttentionWake = ConnectionPrefs.agentAttentionWake(this)
         setTheme(if (lightTheme) R.style.Theme_VibeMote_CeramicLight else R.style.Theme_VibeMote_DeepSpace)
         super.onCreate(savedInstanceState)
         palette = Palette.from(this)
@@ -163,6 +225,14 @@ class MainActivity : AppCompatActivity(), RustCallback {
         fixedRow = findViewById(R.id.fixedRow)
         voiceDeck = findViewById(R.id.voiceDeck)
         scrollStrip = findViewById(R.id.scrollStrip)
+        viewSegment = findViewById(R.id.viewSegment)
+        centerHost = findViewById(R.id.centerHost)
+        utilityPanel = findViewById(R.id.utilityPanel)
+        trackpad = findViewById(R.id.trackpad)
+        buildAgentCard()
+        setupInteractionViews()
+        viewSegment.setSelected(currentTab, notify = false)
+        applyTabVisibility()
 
         adapter = ActionCardAdapter(
             this, palette,
@@ -182,15 +252,8 @@ class MainActivity : AppCompatActivity(), RustCallback {
         modeLabel.setOnClickListener { openConnectSheet(0) }
         rttLabel.setOnClickListener { openConnectSheet(0) }
         statusDot.setOnClickListener { openConnectSheet(0) }
-        subtitleCard.setOnClickListener { copyLastText() }
-
-        scrollStrip.onScroll = { delta ->
-            val t = transport
-            if (t == null || (!isBtMode && !connectedWifiUsb)) {
-                toast("请先连接手机（点顶部状态）")
-            } else {
-                t.sendScroll(delta)
-            }
+        subtitleCard.setOnClickListener {
+            if (isVoiceCardVisible()) copyLastText()
         }
 
         voiceDeck.mode = voiceMode
@@ -220,6 +283,379 @@ class MainActivity : AppCompatActivity(), RustCallback {
             it.setStatus(statusSummary())
         }
         updateConnectionUi()
+        refreshAgentCard()
+    }
+
+    // ============================================================ Agent 状态卡 / 三视图 / 触控
+
+    private fun buildAgentCard() {
+        agentHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        agentDot = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dpInt(9f), dpInt(9f))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(palette.textTertiary)
+            }
+        }
+        agentStateBadge = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setPadding(dpInt(8f), dpInt(3f), dpInt(8f), dpInt(3f))
+            setTextColor(palette.textPrimary)
+            background = roundedBg(palette.surfaceElevated, 10f, palette.stroke)
+        }
+        agentTitle = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD))
+            setTextColor(palette.textPrimary)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(dpInt(8f), 0, 0, 0)
+        }
+        agentHeader.addView(agentDot)
+        agentHeader.addView(agentStateBadge, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = dpInt(7f) })
+        agentHeader.addView(agentTitle, LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+        ))
+        subtitleCard.addView(agentHeader, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpInt(2f) })
+
+        agentSummaryRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        agentToolChip = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setTextColor(palette.accent)
+            setPadding(dpInt(7f), dpInt(2f), dpInt(7f), dpInt(2f))
+            background = roundedBg(palette.surfaceElevated, 8f, null)
+            visibility = View.GONE
+        }
+        agentSummary = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextColor(palette.textSecondary)
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setLineSpacing(dp(1f), 1f)
+        }
+        agentSummaryRow.addView(agentToolChip)
+        agentSummaryRow.addView(agentSummary, LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+        ).apply { marginStart = dpInt(5f) })
+        subtitleCard.addView(agentSummaryRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpInt(6f) })
+
+        agentQuickRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            visibility = View.GONE
+        }
+        subtitleCard.addView(agentQuickRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpInt(8f) })
+    }
+
+    private fun setupInteractionViews() {
+        scrollStrip.sensitivity = scrollSensitivity
+        scrollStrip.onScroll = { raw -> sendScrollRaw(raw) }
+        trackpad.scrollSensitivity = scrollSensitivity
+        trackpad.cursorSpeed = cursorSpeed
+        trackpad.onMouseMove = { dx, dy -> withConnectedTransport { it.sendMouseMove(dx, dy) } }
+        trackpad.onMouseButton = { button, down ->
+            withConnectedTransport { it.sendMouseButton(button, down) }
+        }
+        trackpad.onMouseClick = { button, double ->
+            withConnectedTransport { it.sendMouseClick(button, double) }
+        }
+        trackpad.onScroll = { raw -> sendScrollRaw(raw) }
+        utilityPanel.onKey = { spec -> sendKey(spec) }
+        utilityPanel.onTypeTextClick = { showTypeTextDialog() }
+        viewSegment.onSelect = { tab -> switchTab(tab) }
+    }
+
+    private fun switchTab(tab: Int) {
+        if (tab == currentTab) return
+        currentTab = tab.coerceIn(0, 2)
+        applyTabVisibility()
+    }
+
+    private fun applyTabVisibility() {
+        if (!::actionGrid.isInitialized) return
+        actionGrid.visibility = if (currentTab == 0) View.VISIBLE else View.GONE
+        trackpad.visibility = if (currentTab == 1) View.VISIBLE else View.GONE
+        utilityPanel.visibility = if (currentTab == 2) View.VISIBLE else View.GONE
+
+        val showStrip = showSideScrollStrip && currentTab != 1
+        scrollStrip.visibility = if (showStrip) View.VISIBLE else View.GONE
+        (actionGrid.layoutParams as? ViewGroup.MarginLayoutParams)?.let {
+            it.marginEnd = dpInt(if (showStrip) 40f else 10f)
+            actionGrid.layoutParams = it
+        }
+        (utilityPanel.layoutParams as? ViewGroup.MarginLayoutParams)?.let {
+            it.marginEnd = dpInt(if (showStrip) 38f else 4f)
+            utilityPanel.layoutParams = it
+        }
+        (trackpad.layoutParams as? ViewGroup.MarginLayoutParams)?.let {
+            it.marginEnd = dpInt(16f)
+            trackpad.layoutParams = it
+        }
+    }
+
+    private fun sendScrollRaw(raw: Int) {
+        if (raw == 0) return
+        val delta = if (naturalScroll) -raw else raw
+        withConnectedTransport { it.sendScroll(delta) }
+    }
+
+    private fun sendKey(spec: String) {
+        if (spec.isBlank()) return
+        withConnectedTransport { it.sendKey(spec) }
+    }
+
+    private fun withConnectedTransport(block: (RemoteTransport) -> Unit) {
+        val t = transport
+        if (t == null || (!isBtMode && !connectedWifiUsb)) {
+            toast("请先连接电脑或蓝牙 HID（点顶部状态）")
+            return
+        }
+        block(t)
+    }
+
+    private fun showTypeTextDialog() {
+        val input = EditText(this).apply {
+            hint = "输入任意中文 / 英文文本"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            maxLines = 4
+            setTextColor(palette.textPrimary)
+            setHintTextColor(palette.textTertiary)
+            setPadding(dpInt(14f), dpInt(12f), dpInt(14f), dpInt(12f))
+            background = roundedBg(palette.surfaceElevated, 12f, palette.stroke)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("键入文本到电脑")
+            .setView(input)
+            .setNegativeButton("取消", null)
+            .setNeutralButton("发送并回车") { _, _ ->
+                val text = input.text.toString()
+                if (text.isNotEmpty()) {
+                    withConnectedTransport {
+                        it.sendTypeText(text)
+                        it.sendKey("ENTER")
+                    }
+                }
+            }
+            .setPositiveButton("发送文本") { _, _ ->
+                val text = input.text.toString()
+                if (text.isNotEmpty()) withConnectedTransport { it.sendTypeText(text) }
+            }
+            .create()
+        dialog.show()
+    }
+
+    private fun scheduleVoiceReturn() {
+        voiceReturnRunnable?.let { uiHandler.removeCallbacks(it) }
+        val r = Runnable {
+            if (!voiceActive && lastVoiceUiState == VoiceDeckView.State.Idle) {
+                refreshAgentCard()
+            }
+        }
+        voiceReturnRunnable = r
+        uiHandler.postDelayed(r, 3100L)
+    }
+
+    private fun isVoiceCardVisible(): Boolean {
+        if (lastVoiceUiState != VoiceDeckView.State.Idle) return true
+        return voiceFinishedAt > 0L && System.currentTimeMillis() - voiceFinishedAt < 3000L
+    }
+
+    private fun agentStateColor(state: String): Int = when (state) {
+        "thinking" -> 0xFF0A84FF.toInt()
+        "tool_use" -> 0xFF64D2FF.toInt()
+        "waiting_approval" -> 0xFFFF9F0A.toInt()
+        "done" -> 0xFF30D158.toInt()
+        "error" -> 0xFFFF453A.toInt()
+        else -> palette.textTertiary
+    }
+
+    private fun agentStateLabel(state: String): String = when (state) {
+        "thinking" -> "思考中"
+        "tool_use" -> "调用工具"
+        "waiting_approval" -> "等待确认"
+        "done" -> "已完成"
+        "error" -> "异常"
+        else -> "待命"
+    }
+
+    private fun prettySpec(spec: String): String {
+        val s = spec.trim()
+        if (s.startsWith("TEXT:", ignoreCase = true)) return s.substring(5)
+        return s
+    }
+
+    private fun startAgentPulse(state: String) {
+        agentPulse?.cancel()
+        agentDot.alpha = 1f
+        if (state != "thinking" && state != "tool_use" && state != "waiting_approval") return
+        agentPulse = ObjectAnimator.ofFloat(agentDot, "alpha", 1f, 0.35f).apply {
+            duration = 650
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            start()
+        }
+    }
+
+    private fun refreshAgentCard() {
+        if (!::agentHeader.isInitialized) return
+        val voiceVisible = isVoiceCardVisible()
+        val st = agentStatus
+        if (voiceVisible || st == null) {
+            subtitleLabel.visibility = View.VISIBLE
+            subtitleText.visibility = View.VISIBLE
+            subtitleHint.visibility = View.VISIBLE
+            agentHeader.visibility = View.GONE
+            agentSummaryRow.visibility = View.GONE
+            agentQuickRow.visibility = View.GONE
+            agentPulse?.cancel()
+            return
+        }
+        subtitleLabel.visibility = View.GONE
+        subtitleText.visibility = View.GONE
+        subtitleHint.visibility = View.GONE
+        agentHeader.visibility = View.VISIBLE
+        agentSummaryRow.visibility = View.VISIBLE
+
+        val color = agentStateColor(st.state)
+        (agentDot.background as? GradientDrawable)?.let { it.setColor(color) }
+        agentStateBadge.text = agentStateLabel(st.state)
+        agentStateBadge.setTextColor(color)
+        agentStateBadge.background = roundedBg(Color.argb(28, Color.red(color), Color.green(color), Color.blue(color)), 10f, color)
+        agentTitle.text = st.title.ifBlank { "Agent" }
+        if (st.tool.isNotBlank()) {
+            agentToolChip.visibility = View.VISIBLE
+            agentToolChip.text = st.tool
+        } else {
+            agentToolChip.visibility = View.GONE
+        }
+        agentSummary.text = st.summary.ifBlank { agentStateLabel(st.state) }
+        startAgentPulse(st.state)
+
+        val attention = st.state == "waiting_approval" || st.needsAttention
+        subtitleCard.background = if (attention) {
+            roundedBg(palette.surface, 16f, palette.polishing, 1.2f)
+        } else {
+            ContextCompat.getDrawable(this, R.drawable.bg_card)
+        }
+
+        agentQuickRow.removeAllViews()
+        if (st.quickActions.isEmpty()) {
+            agentQuickRow.visibility = View.GONE
+        } else {
+            agentQuickRow.visibility = View.VISIBLE
+            st.quickActions.take(3).forEachIndexed { index, qa ->
+                val toneColor = when (qa.tone) {
+                    "accent" -> palette.accent
+                    "danger" -> palette.error
+                    else -> palette.textSecondary
+                }
+                val label = buildString {
+                    append(qa.label.ifBlank { prettySpec(qa.spec) })
+                    val specText = prettySpec(qa.spec)
+                    if (specText.isNotBlank() && !qa.label.contains(specText, ignoreCase = true)) {
+                        append(" ")
+                        append(specText)
+                    }
+                }
+                val btn = TextView(this).apply {
+                    text = label
+                    gravity = Gravity.CENTER
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD))
+                    setTextColor(toneColor)
+                    setPadding(dpInt(8f), dpInt(6f), dpInt(8f), dpInt(6f))
+                    background = rippleBg(palette, palette.surfaceElevated, 12f, toneColor)
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener { v ->
+                        v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                        sendKey(qa.spec)
+                    }
+                }
+                agentQuickRow.addView(btn, LinearLayout.LayoutParams(
+                    0, dpInt(34f), 1f
+                ).apply {
+                    marginStart = dpInt(if (index == 0) 0f else 3f)
+                    marginEnd = dpInt(if (index == st.quickActions.take(3).lastIndex) 0f else 3f)
+                })
+            }
+        }
+    }
+
+    private fun parseAgentStatus(obj: JSONObject): AgentStatusUi {
+        val actions = mutableListOf<AgentQuickActionUi>()
+        val arr = obj.optJSONArray("quick_actions")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val a = arr.optJSONObject(i) ?: continue
+                val label = a.optString("label")
+                val spec = a.optString("spec")
+                if (label.isNotBlank() || spec.isNotBlank()) {
+                    actions.add(AgentQuickActionUi(label, spec, a.optString("tone", "neutral")))
+                }
+            }
+        }
+        val state = obj.optString("state", "idle").ifBlank { "idle" }
+        val needs = obj.optBoolean("needs_attention", false) || state == "waiting_approval"
+        return AgentStatusUi(
+            agent = obj.optString("agent", "custom"),
+            state = state,
+            title = obj.optString("title").ifBlank { "Agent" },
+            summary = obj.optString("summary"),
+            tool = if (obj.isNull("tool")) "" else obj.optString("tool"),
+            needsAttention = needs,
+            quickActions = actions,
+            updatedAtMs = obj.optLong("updated_at_ms", 0L)
+        )
+    }
+
+    private fun handleAgentStatus(obj: JSONObject) {
+        val st = parseAgentStatus(obj)
+        agentStatus = st
+        val sig = listOf(st.state, st.needsAttention, st.title, st.summary, st.tool).joinToString("|")
+        if (st.needsAttention || st.state == "waiting_approval") {
+            if (sig != lastAgentAttentionSig) {
+                lastAgentAttentionSig = sig
+                if (agentAttentionWake) triggerAgentAttention()
+            }
+        } else {
+            lastAgentAttentionSig = ""
+        }
+        refreshAgentCard()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun triggerAgentAttention() {
+        val vib = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+        if (vib != null) {
+            try {
+                val pattern = longArrayOf(0L, 45L, 90L, 55L)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    vib.vibrate(VibrationEffect.createWaveform(pattern, -1))
+                } else {
+                    vib.vibrate(pattern, -1)
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        if (idleDimmer?.isDimmed == true) {
+            idleDimmer?.wakeFor(5000L)
+        }
     }
 
     private fun autoReconnectIfNeeded() {
@@ -396,6 +832,35 @@ class MainActivity : AppCompatActivity(), RustCallback {
                 prefs.edit().putString("voice_mode", mode).apply()
                 if (::voiceDeck.isInitialized) voiceDeck.mode = mode
                 toast("语音操作方式：${voiceModeTitle(mode)}")
+            },
+            naturalScroll = naturalScroll,
+            scrollSensitivity = scrollSensitivity,
+            cursorSpeed = cursorSpeed,
+            showSideScrollStrip = showSideScrollStrip,
+            agentAttentionWake = agentAttentionWake,
+            onNaturalScrollChanged = { checked ->
+                naturalScroll = checked
+                ConnectionPrefs.setNaturalScroll(this, checked)
+            },
+            onScrollSensitivityChanged = { value ->
+                scrollSensitivity = value
+                ConnectionPrefs.setScrollSensitivity(this, value)
+                if (::scrollStrip.isInitialized) scrollStrip.sensitivity = value
+                if (::trackpad.isInitialized) trackpad.scrollSensitivity = value
+            },
+            onCursorSpeedChanged = { value ->
+                cursorSpeed = value
+                ConnectionPrefs.setCursorSpeed(this, value)
+                if (::trackpad.isInitialized) trackpad.cursorSpeed = value
+            },
+            onShowSideScrollStripChanged = { checked ->
+                showSideScrollStrip = checked
+                ConnectionPrefs.setShowSideScrollStrip(this, checked)
+                applyTabVisibility()
+            },
+            onAgentAttentionWakeChanged = { checked ->
+                agentAttentionWake = checked
+                ConnectionPrefs.setAgentAttentionWake(this, checked)
             }
         ).show()
     }
@@ -680,6 +1145,7 @@ class MainActivity : AppCompatActivity(), RustCallback {
                 lockedPreset = false
                 renderPreset()
                 updateConnectionServiceText()
+                obj.optJSONObject("agent_status")?.let { handleAgentStatus(it) }
                 val serverName = jsonStr(obj, "host_name").ifBlank { hostLabel }
                 toast("已连接电脑：$serverName")
             }
@@ -706,6 +1172,7 @@ class MainActivity : AppCompatActivity(), RustCallback {
                 }
             }
             "state" -> handleServerState(obj)
+            "agent_status" -> handleAgentStatus(obj)
             "auth_error" -> {
                 val msg = jsonStr(obj, "message").ifBlank { "配对失败" }
                 toast("配对失败：$msg")
@@ -722,6 +1189,7 @@ class MainActivity : AppCompatActivity(), RustCallback {
         val finalText = jsonStr(obj, "final_text")
         val error = jsonStr(obj, "error")
         val level = obj.optDouble("level", 0.0).toFloat().coerceIn(0f, 1f)
+        val wasVoice = lastVoiceUiState != VoiceDeckView.State.Idle || voiceActive
         when (phase) {
             "listening" -> {
                 voiceActive = true
@@ -734,6 +1202,9 @@ class MainActivity : AppCompatActivity(), RustCallback {
                     palette.textPrimary,
                     "松手结束 · 实时识别中"
                 )
+                voiceFinishedAt = 0L
+                voiceReturnRunnable?.let { uiHandler.removeCallbacks(it) }
+                refreshAgentCard()
             }
             "polishing" -> {
                 voiceActive = false
@@ -745,6 +1216,9 @@ class MainActivity : AppCompatActivity(), RustCallback {
                     palette.polishing,
                     "二次纠错 / 智能文字整理"
                 )
+                voiceFinishedAt = 0L
+                voiceReturnRunnable?.let { uiHandler.removeCallbacks(it) }
+                refreshAgentCard()
             }
             "error" -> {
                 voiceActive = false
@@ -752,6 +1226,9 @@ class MainActivity : AppCompatActivity(), RustCallback {
                 voiceDeck.clearLock()
                 voiceDeck.state = VoiceDeckView.State.Idle
                 updateSubtitle("出错了", error.ifBlank { "识别失败" }, palette.error, "可重新按住说话")
+                voiceFinishedAt = System.currentTimeMillis()
+                scheduleVoiceReturn()
+                refreshAgentCard()
             }
             else -> {
                 voiceActive = false
@@ -772,6 +1249,11 @@ class MainActivity : AppCompatActivity(), RustCallback {
                         else "连接电脑后即可开始语音输入"
                     )
                 }
+                if (wasVoice) {
+                    voiceFinishedAt = System.currentTimeMillis()
+                    scheduleVoiceReturn()
+                }
+                refreshAgentCard()
             }
         }
     }
@@ -846,6 +1328,9 @@ class MainActivity : AppCompatActivity(), RustCallback {
         voiceDeck.state = VoiceDeckView.State.Listening
         t.startVoice()
         updateSubtitle("正在聆听…", "请开始说话…", palette.textPrimary, "松手结束 · 实时识别中")
+        voiceFinishedAt = 0L
+        voiceReturnRunnable?.let { uiHandler.removeCallbacks(it) }
+        refreshAgentCard()
     }
 
     private fun stopVoiceFromUi(cancelled: Boolean) {
@@ -865,6 +1350,8 @@ class MainActivity : AppCompatActivity(), RustCallback {
         voiceDeck.clearLock()
         if (cancelled) {
             updateSubtitle("已取消", "本段语音已取消", palette.textSecondary, "可重新按住说话")
+            voiceFinishedAt = System.currentTimeMillis()
+            scheduleVoiceReturn()
         } else {
             updateSubtitle(
                 "校验 / 二次纠错中…",
@@ -872,7 +1359,10 @@ class MainActivity : AppCompatActivity(), RustCallback {
                 palette.polishing,
                 "松手后由豆包返回最终文本"
             )
+            voiceFinishedAt = 0L
+            voiceReturnRunnable?.let { uiHandler.removeCallbacks(it) }
         }
+        refreshAgentCard()
     }
 
     override fun onRequestPermissionsResult(
@@ -976,6 +1466,9 @@ class MainActivity : AppCompatActivity(), RustCallback {
     }
 
     override fun onDestroy() {
+        voiceReturnRunnable?.let { uiHandler.removeCallbacks(it) }
+        uiHandler.removeCallbacksAndMessages(null)
+        agentPulse?.cancel()
         idleDimmer?.release()
         if (isFinishing) {
             try { (transport as? WifiUsbTransport)?.disconnect() } catch (_: Throwable) {}

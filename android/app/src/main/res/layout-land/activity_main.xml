@@ -98,14 +98,14 @@
                 android:id="@+id/subtitleCard"
                 android:layout_width="match_parent"
                 android:layout_height="0dp"
-                android:layout_marginTop="10dp"
+                android:layout_marginTop="8dp"
                 android:layout_weight="1"
                 android:background="@drawable/bg_card"
                 android:clickable="true"
                 android:focusable="true"
                 android:gravity="center_vertical"
                 android:orientation="vertical"
-                android:padding="14dp">
+                android:padding="12dp">
 
                 <TextView
                     android:id="@+id/subtitleLabel"
@@ -119,23 +119,31 @@
                     android:id="@+id/subtitleText"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
-                    android:maxLines="3"
+                    android:layout_marginTop="3dp"
+                    android:ellipsize="end"
+                    android:maxLines="2"
                     android:text="@string/subtitle_placeholder"
                     android:textColor="?attr/vm_text_primary"
-                    android:textSize="18sp"
+                    android:textSize="17sp"
                     android:textStyle="bold" />
 
                 <TextView
                     android:id="@+id/subtitleHint"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
+                    android:layout_marginTop="4dp"
+                    android:ellipsize="end"
                     android:maxLines="2"
                     android:text="@string/subtitle_hint"
                     android:textColor="?attr/vm_text_tertiary"
                     android:textSize="11sp" />
             </LinearLayout>
+
+            <com.vibemote.ui.SegmentedPillView
+                android:id="@+id/viewSegment"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp" />
 
             <LinearLayout
                 android:id="@+id/fixedRow"
@@ -148,30 +156,44 @@
             <com.vibemote.ui.VoiceDeckView
                 android:id="@+id/voiceDeck"
                 android:layout_width="match_parent"
-                android:layout_height="76dp"
-                android:layout_marginTop="10dp" />
+                android:layout_height="74dp"
+                android:layout_marginTop="8dp" />
         </LinearLayout>
 
-        <LinearLayout
+        <FrameLayout
+            android:id="@+id/centerHost"
             android:layout_width="0dp"
             android:layout_height="match_parent"
-            android:layout_weight="1.25"
-            android:baselineAligned="false"
-            android:orientation="horizontal">
+            android:layout_weight="1.25">
 
             <androidx.recyclerview.widget.RecyclerView
                 android:id="@+id/actionGrid"
-                android:layout_width="0dp"
+                android:layout_width="match_parent"
                 android:layout_height="match_parent"
-                android:layout_weight="1"
+                android:layout_marginEnd="38dp"
                 android:clipToPadding="false"
                 android:overScrollMode="never" />
 
+            <com.vibemote.ui.UtilityPanelView
+                android:id="@+id/utilityPanel"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:layout_marginEnd="38dp"
+                android:visibility="gone" />
+
+            <com.vibemote.ui.TrackpadView
+                android:id="@+id/trackpad"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:layout_marginEnd="24dp"
+                android:visibility="gone" />
+
             <com.vibemote.ui.ScrollStripView
                 android:id="@+id/scrollStrip"
-                android:layout_width="34dp"
+                android:layout_width="28dp"
                 android:layout_height="match_parent"
-                android:layout_marginStart="6dp" />
-        </LinearLayout>
+                android:layout_gravity="end|top"
+                android:layout_marginEnd="4dp" />
+        </FrameLayout>
     </LinearLayout>
 </FrameLayout>

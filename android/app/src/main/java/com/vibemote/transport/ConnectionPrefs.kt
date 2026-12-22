@@ -57,4 +57,51 @@ object ConnectionPrefs {
     fun token(context: Context): String =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString("token", "") ?: ""
+
+    // ---- v0.4.0 触控板 / 滚轮 / Agent 提醒偏好 ----
+
+    fun naturalScroll(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean("natural_scroll", true)
+
+    fun setNaturalScroll(context: Context, value: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean("natural_scroll", value).apply()
+    }
+
+    fun scrollSensitivity(context: Context): Float =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getFloat("scroll_sensitivity", 1.0f).coerceIn(0.5f, 2.5f)
+
+    fun setScrollSensitivity(context: Context, value: Float) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putFloat("scroll_sensitivity", value.coerceIn(0.5f, 2.5f)).apply()
+    }
+
+    fun cursorSpeed(context: Context): Float =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getFloat("cursor_speed", 1.2f).coerceIn(0.5f, 3.0f)
+
+    fun setCursorSpeed(context: Context, value: Float) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putFloat("cursor_speed", value.coerceIn(0.5f, 3.0f)).apply()
+    }
+
+    fun showSideScrollStrip(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean("show_side_scroll_strip", true)
+
+    fun setShowSideScrollStrip(context: Context, value: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean("show_side_scroll_strip", value).apply()
+    }
+
+    fun agentAttentionWake(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean("agent_attention_wake", true)
+
+    fun setAgentAttentionWake(context: Context, value: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean("agent_attention_wake", value).apply()
+    }
 }

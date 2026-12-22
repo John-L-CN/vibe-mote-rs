@@ -194,10 +194,10 @@ pub fn builtin_presets() -> Vec<AgentPreset> {
         ),
         preset(
             "deepseek_harness",
-            "DeepSeek",
-            "DeepSeek / DSH",
+            "DeepSeek Harness",
+            "DeepSeek Harness / DSH",
             &["deepseek-harness.exe", "dsh.exe"],
-            &["DeepSeek", "DeepSeekRuntime", "deepseek-harness"],
+            &["DeepSeek Harness", "DeepSeekRuntime", "DeepSeek", "deepseek-harness"],
             vec![
                 A::text_enter("compact", "压缩上下文", "/compact", "compact"),
                 A::text_enter("clear", "清空会话", "/clear", "clear"),

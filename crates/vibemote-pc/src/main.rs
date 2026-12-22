@@ -18,6 +18,7 @@ mod audio;
 mod config;
 mod console;
 mod doubao;
+mod harness_watch;
 mod input;
 mod keys;
 mod logging;
@@ -42,7 +43,7 @@ use doubao::{
 use input::{StreamingTyper, TyperWorker};
 use overlay::{Overlay, OverlayState, TrayStatus, UiEvent};
 use vibemote_core::presets::{self, ActionButton, AgentPreset, MacroStep};
-use vibemote_core::protocol::{ClientMsg, ServerMsg};
+use vibemote_core::protocol::{AgentStatusPayload, ClientMsg, ServerMsg};
 
 /// 最长单次聆听时长：超过后仍没收到遥控器的松开事件，就自动结束（兜底）
 const MAX_LISTEN: Duration = Duration::from_secs(120);
@@ -62,6 +63,13 @@ const PRESS_BOUNCE_GUARD: Duration = Duration::from_millis(80);
 const KEYS_DISABLED_MSG: &str = "普通按键已禁用（可在按键页开启）";
 /// 手机 State 电平推送最小间隔
 const MOBILE_STATE_MIN_INTERVAL: Duration = Duration::from_millis(100);
+
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
 
 /// 上一段还在收尾（识别/润色）时新按下的语音键：先把这段的音频缓存下来，
 /// 等上一段最终文字上屏后再开新会话，避免把上一段的尾巴直接取消掉。
@@ -93,6 +101,7 @@ enum AppEvent {
     TyperLog(String),
     Mobile(server::MobileEvent),
     Window(window_watch::WindowEvent),
+    AgentStatus(AgentStatusPayload),
 }
 
 fn main() {
@@ -341,6 +350,11 @@ struct DaemonState {
     mobile_error: Option<String>,
     presets: Vec<AgentPreset>,
     window_watch: window_watch::WindowWatchHandle,
+    harness_watch: harness_watch::HarnessWatchHandle,
+    /// 显式 Agent 状态 + TTL 过期时刻（None = 直到下次覆盖）。
+    agent_status: Option<(AgentStatusPayload, Option<Instant>)>,
+    /// 最近一次下发的 window 兜底状态（去重用）。
+    last_window_fallback: String,
 }
 
 impl DaemonState {
@@ -713,16 +727,19 @@ impl DaemonState {
     // ---------------- 手机服务端 / 模板 ----------------
 
     fn welcome_ctx(&self) -> server::WelcomeContext {
-        server::WelcomeContext::new(
+        let mut ctx = server::WelcomeContext::new(
             self.cfg.active_preset.clone(),
             self.cfg.auto_follow_preset,
             self.presets.clone(),
-        )
+        );
+        ctx.agent_status = self.agent_status.as_ref().map(|(s, _)| s.clone());
+        ctx
     }
 
     fn update_mobile_watch_active(&self) {
-        let active = self.mobile_connected && self.cfg.auto_follow_preset && !self.mobile_locked;
-        self.window_watch.set_active(active);
+        self.window_watch.set_active(self.mobile_connected);
+        self.harness_watch
+            .set_active(self.mobile_connected && self.cfg.agent_status_watch);
     }
 
     fn sync_console_all(&self) {
@@ -950,6 +967,116 @@ impl DaemonState {
         Ok(())
     }
 
+    // ---------------- Agent / Harness 状态 ----------------
+
+    fn sync_console_agent_status(&self) {
+        let Some(c) = &self.console else {
+            return;
+        };
+        let st = self.agent_status.as_ref().map(|(s, _)| s.clone());
+        c.update(move |s| s.agent_status = st);
+    }
+
+    fn broadcast_agent_status(&self, st: &AgentStatusPayload) {
+        if let Some(srv) = &self.mobile {
+            srv.broadcaster.update_welcome(self.welcome_ctx());
+            let _ = srv.broadcaster.send(ServerMsg::AgentStatus(st.clone()));
+        }
+    }
+
+    fn set_agent_status(&mut self, mut st: AgentStatusPayload) {
+        st.normalize(unix_ms());
+        let expires = if st.ttl_secs == 0 {
+            None
+        } else {
+            Some(Instant::now() + Duration::from_secs(st.ttl_secs as u64))
+        };
+        self.agent_status = Some((st.clone(), expires));
+        self.last_window_fallback.clear();
+        self.sync_console_agent_status();
+        self.broadcast_agent_status(&st);
+    }
+
+    fn push_idle_status(&mut self, prev: Option<&AgentStatusPayload>) {
+        let mut idle = prev.cloned().unwrap_or_default();
+        idle.state = "idle".into();
+        idle.summary.clear();
+        idle.tool = None;
+        idle.needs_attention = false;
+        idle.quick_actions.clear();
+        idle.ttl_secs = 0;
+        idle.updated_at_ms = unix_ms();
+        idle.normalize(unix_ms());
+        self.agent_status = None;
+        self.sync_console_agent_status();
+        self.broadcast_agent_status(&idle);
+    }
+
+    fn clear_agent_status(&mut self) {
+        let prev = self.agent_status.as_ref().map(|(s, _)| s.clone());
+        self.last_window_fallback.clear();
+        self.push_idle_status(prev.as_ref());
+    }
+
+    fn expire_agent_status_if_needed(&mut self) {
+        let expired = self
+            .agent_status
+            .as_ref()
+            .and_then(|(_, deadline)| *deadline)
+            .map(|deadline| Instant::now() >= deadline)
+            .unwrap_or(false);
+        if !expired {
+            return;
+        }
+        let prev = self.agent_status.as_ref().map(|(s, _)| s.clone());
+        self.push_idle_status(prev.as_ref());
+    }
+
+    fn handle_foreground_changed(
+        &mut self,
+        preset_id: Option<String>,
+        process_name: String,
+        window_title: String,
+    ) {
+        if !self.mobile_connected {
+            return;
+        }
+        let explicit_active = self
+            .agent_status
+            .as_ref()
+            .map(|(s, _)| s.is_active())
+            .unwrap_or(false);
+        if explicit_active {
+            return;
+        }
+        let title = preset_id
+            .as_deref()
+            .and_then(|id| presets::find_preset(&self.presets, id))
+            .map(|p| p.name.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(process_name);
+        let key = format!("{title}\u{1f}{window_title}");
+        if key == self.last_window_fallback {
+            return;
+        }
+        self.last_window_fallback = key;
+        let mut st = AgentStatusPayload {
+            agent: "window".into(),
+            state: "idle".into(),
+            title,
+            summary: window_title,
+            tool: None,
+            needs_attention: false,
+            quick_actions: Vec::new(),
+            ttl_secs: 0,
+            updated_at_ms: unix_ms(),
+        };
+        st.normalize(unix_ms());
+        if let Some(srv) = &self.mobile {
+            let _ = srv.broadcaster.send(ServerMsg::AgentStatus(st));
+        }
+    }
+
     // ---------------- 事件处理 ----------------
 
     fn handle_ui(&mut self, uev: UiEvent) {
@@ -1033,6 +1160,12 @@ impl DaemonState {
                     let _ = tx.send(res);
                 }
             }
+            UiEvent::AgentStatusPush(st) => {
+                self.set_agent_status(st);
+            }
+            UiEvent::AgentStatusClear => {
+                self.clear_agent_status();
+            }
             UiEvent::UpdateConfig {
                 cfg: mut new_cfg,
                 reply,
@@ -1062,6 +1195,8 @@ impl DaemonState {
                     || new_cfg.mobile_tokens != self.cfg.mobile_tokens;
                 let follow_changed = new_cfg.auto_follow_preset != self.cfg.auto_follow_preset;
                 let preset_changed = new_cfg.active_preset != self.cfg.active_preset;
+                let agent_file_changed = new_cfg.agent_status_file != self.cfg.agent_status_file;
+                let agent_watch_changed = new_cfg.agent_status_watch != self.cfg.agent_status_watch;
                 if presets::find_preset(&self.presets, &new_cfg.active_preset).is_none() {
                     new_cfg.active_preset = "cursor".into();
                 }
@@ -1149,6 +1284,13 @@ impl DaemonState {
                             "关闭"
                         }
                     ));
+                }
+                if agent_file_changed {
+                    self.harness_watch
+                        .set_path(self.cfg.agent_status_file.clone());
+                }
+                if agent_watch_changed && !self.cfg.agent_status_watch {
+                    self.last_window_fallback.clear();
                 }
                 self.update_mobile_watch_active();
                 self.sync_console_all();
@@ -1551,6 +1693,23 @@ impl DaemonState {
                             logging::info(&format!("手机更新动作失败：{e}"));
                         }
                     }
+                    ClientMsg::MouseMove { dx, dy } => {
+                        let _ = keys::trigger_mouse_move(dx, dy);
+                    }
+                    ClientMsg::MouseButton { button, down } => {
+                        let _ = keys::trigger_mouse_button(&button, down);
+                    }
+                    ClientMsg::MouseClick { button, double } => {
+                        let _ = keys::trigger_mouse_click(&button, double);
+                    }
+                    ClientMsg::TypeText { text } => {
+                        if !text.is_empty() {
+                            self.typer_worker.type_text_async(text);
+                        }
+                    }
+                    ClientMsg::Key { spec } => {
+                        let _ = keys::trigger_action(&spec);
+                    }
                 }
             }
             server::MobileEvent::Audio { id, pcm } => {
@@ -1592,6 +1751,13 @@ impl DaemonState {
                 self.sync_console_all();
                 self.sync_mobile_state(true);
             }
+            window_watch::WindowEvent::ForegroundChanged {
+                preset_id,
+                process_name,
+                window_title,
+            } => {
+                self.handle_foreground_changed(preset_id, process_name, window_title);
+            }
         }
     }
 
@@ -1606,6 +1772,7 @@ impl DaemonState {
             AppEvent::Remote(rev) => self.handle_remote(rev),
             AppEvent::Mobile(mev) => self.handle_mobile(mev),
             AppEvent::Window(wev) => self.handle_window(wev),
+            AppEvent::AgentStatus(st) => self.set_agent_status(st),
         }
     }
 
@@ -1806,6 +1973,7 @@ impl DaemonState {
                 }
             }
 
+            self.expire_agent_status_if_needed();
             self.sync_tray_status();
             self.sync_mobile_state(false);
 
@@ -1845,6 +2013,9 @@ impl DaemonState {
             }
             if let Some(t) = self.error_hide_at {
                 add_deadline(t);
+            }
+            if let Some((_, Some(deadline))) = &self.agent_status {
+                add_deadline(*deadline);
             }
             if let Some(t) = self.mobile_last_state_push.checked_add(MOBILE_STATE_MIN_INTERVAL) {
                 if self.active || self.current.is_some() {
@@ -1904,6 +2075,7 @@ impl DaemonState {
             ms.stop();
         }
         self.window_watch.stop();
+        self.harness_watch.stop();
         self.overlay.shutdown();
         std::thread::sleep(Duration::from_millis(200));
         logging::info("VibeMote 已退出");
@@ -2037,6 +2209,13 @@ fn run_daemon(silent: bool) {
         })
     };
 
+    let harness_watch = {
+        let tx = app_tx.clone();
+        harness_watch::HarnessWatchHandle::spawn(cfg.agent_status_file.clone(), move |st| {
+            let _ = tx.send(AppEvent::AgentStatus(st));
+        })
+    };
+
     let pipeline = AudioPipeline::new(cfg.gain, cfg.agc);
     let mut state = DaemonState {
         cfg,
@@ -2078,6 +2257,9 @@ fn run_daemon(silent: bool) {
         mobile_error: None,
         presets,
         window_watch,
+        harness_watch,
+        agent_status: None,
+        last_window_fallback: String::new(),
     };
 
     state.restart_mobile_server();

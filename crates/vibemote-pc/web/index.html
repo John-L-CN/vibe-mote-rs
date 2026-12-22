@@ -650,6 +650,18 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
           <div class="hint" style="margin-top:6px">手机已连接且未手动锁定模板时，PC 检测到前景窗口（进程名 / 标题）会自动推荐并同步切换对应模板；每套模板含 6 个上区动态动作 + 4 个下区固定动作。</div>
           <div class="mobile-grid" id="presetGrid" style="margin-top:12px"></div>
         </div>
+        <div class="card" style="margin-top:14px">
+          <div class="card-title">Agent 状态桥接</div>
+          <div class="hint">本机回环推送接口：<code>POST /api/agent/status</code>（端口 <span id="agentStatusPort">18787</span>）。支持完整 <code>AgentStatusPayload</code>，也支持极简 <code>{"state":"waiting_approval","summary":"等待确认执行命令"}</code>，缺省字段会自动补齐。</div>
+          <div class="usb-cmd" style="margin-top:10px">
+            <code id="agentStatusCmd">curl.exe -s -X POST http://127.0.0.1:18787/api/agent/status -H "Content-Type: application/json" -d "{\"state\":\"waiting_approval\",\"summary\":\"等待确认执行命令\"}"</code>
+            <button class="btn" id="btnCopyAgentStatus" type="button">一键复制测试命令</button>
+          </div>
+          <div class="rows" style="margin-top:10px">
+            <div class="srow"><span class="k">当前收到的 Agent 状态</span><span class="v" id="agentStatusPreview">—</span></div>
+          </div>
+          <div class="hint">状态写入后立即推送到手机；DELETE /api/agent/status 可手动清回待命。也可在配置里用 <code>agent_status_file</code> 指向 JSON / JSONL 状态文件由上位机自动监听。</div>
+        </div>
       </section>
 
       <!-- ==================== 设置 ==================== -->
@@ -1168,6 +1180,29 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
       done();
     }
   });
+  el('btnCopyAgentStatus').addEventListener('click', function(){
+    var text = el('agentStatusCmd').textContent || '';
+    if (!text) return;
+    var done = function(){ toast('已复制 Agent 状态测试命令'); };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(function(){ fallbackCopy(text); done(); });
+    } else {
+      fallbackCopy(text);
+      done();
+    }
+  });
+  function renderAgentBridge(data){
+    if (!data) return;
+    var port = data.port || 18787;
+    el('agentStatusPort').textContent = String(port);
+    var payload = '{"state":"waiting_approval","summary":"等待确认执行命令"}';
+    el('agentStatusCmd').textContent = 'curl.exe -s -X POST http://127.0.0.1:' + port +
+      '/api/agent/status -H "Content-Type: application/json" --data-raw \'' + payload + '\'';
+    var st = data.agent_status;
+    el('agentStatusPreview').textContent = st
+      ? ((st.title || 'Agent') + ' · ' + (st.state || 'idle') + (st.summary ? ' · ' + st.summary : ''))
+      : '—（待命 / 未收到显式状态）';
+  }
   function fallbackCopy(text){
     try {
       var ta = document.createElement('textarea');
@@ -1356,6 +1391,7 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
       if (typeof data.log_seq === 'number') lastLogSeq = data.log_seq;
       S = data;
       render();
+      renderAgentBridge(data);
     }).catch(function(e){
       if (!networkDown) {
         networkDown = true;

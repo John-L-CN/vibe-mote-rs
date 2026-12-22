@@ -30,6 +30,12 @@ pub enum WindowEvent {
         preset_id: String,
         window_title: String,
     },
+    /// 前景窗口切换（无论是否命中模板），供 Agent 状态卡的轻量 window 兜底显示。
+    ForegroundChanged {
+        preset_id: Option<String>,
+        process_name: String,
+        window_title: String,
+    },
 }
 
 struct WatchState {
@@ -130,6 +136,7 @@ where
     F: Fn(WindowEvent),
 {
     let mut last_recommendation: Option<String> = None;
+    let mut last_foreground: Option<String> = None;
     let mut seen_gen: u64 = 0;
     loop {
         // 未激活时彻底阻塞；零轮询。
@@ -138,6 +145,7 @@ where
             while !g.stop && !g.active {
                 // 失活即清空上次推荐，重新激活后能立刻重新推荐当前窗口
                 last_recommendation = None;
+                last_foreground = None;
                 g = shared.cv.wait(g).unwrap_or_else(|p| p.into_inner());
             }
             if g.stop {
@@ -150,7 +158,12 @@ where
             last_recommendation = None;
         }
 
-        check_once(&presets, &mut last_recommendation, &on_event);
+        check_once(
+            &presets,
+            &mut last_recommendation,
+            &mut last_foreground,
+            &on_event,
+        );
 
         // 间隔 800ms；期间若被停用/停止/预设更新则立即响应。
         let deadline = Instant::now() + POLL_INTERVAL;
@@ -175,14 +188,27 @@ where
     }
 }
 
-fn check_once<F>(presets: &[AgentPreset], last: &mut Option<String>, on_event: &F)
-where
+fn check_once<F>(
+    presets: &[AgentPreset],
+    last: &mut Option<String>,
+    last_foreground: &mut Option<String>,
+    on_event: &F,
+) where
     F: Fn(WindowEvent),
 {
     let Some((process_name, title)) = foreground_window_info() else {
         return;
     };
     let rec = match_preset(presets, &process_name, &title).map(|s| s.to_string());
+    let key = format!("{process_name}\u{1f}{title}\u{1f}{}", rec.clone().unwrap_or_default());
+    if last_foreground.as_deref() != Some(key.as_str()) {
+        *last_foreground = Some(key);
+        on_event(WindowEvent::ForegroundChanged {
+            preset_id: rec.clone(),
+            process_name,
+            window_title: title.clone(),
+        });
+    }
     if rec != *last {
         *last = rec.clone();
         if let Some(preset_id) = rec {

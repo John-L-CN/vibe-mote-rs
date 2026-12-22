@@ -66,6 +66,26 @@ class WifiUsbTransport(
         RustCore.nativeSendScroll(delta)
     }
 
+    override fun sendMouseMove(dx: Int, dy: Int) {
+        RustCore.nativeMouseMove(dx, dy)
+    }
+
+    override fun sendMouseButton(button: String, down: Boolean) {
+        RustCore.nativeMouseButton(button, down)
+    }
+
+    override fun sendMouseClick(button: String, doubleClick: Boolean) {
+        RustCore.nativeMouseClick(button, doubleClick)
+    }
+
+    override fun sendTypeText(text: String) {
+        if (text.isNotEmpty()) RustCore.nativeTypeText(text)
+    }
+
+    override fun sendKey(spec: String) {
+        if (spec.isNotBlank()) RustCore.nativeSendKey(spec)
+    }
+
     override fun selectPreset(presetId: String, locked: Boolean) {
         RustCore.nativeSelectPreset(presetId, locked)
     }

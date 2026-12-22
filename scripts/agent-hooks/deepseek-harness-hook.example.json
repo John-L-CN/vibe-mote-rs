@@ -1,0 +1,46 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"C:/path/to/vibe-mote-rs/scripts/agent-hooks/push-status.ps1\" -Agent deepseek_harness -State thinking -Title \"DeepSeek Harness\" -Summary \"Processing prompt\" -TtlSecs 120"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"C:/path/to/vibe-mote-rs/scripts/agent-hooks/push-status.ps1\" -Agent deepseek_harness -State tool_use -Title \"DeepSeek Harness\" -Summary \"Running tool\" -TtlSecs 300"
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"C:/path/to/vibe-mote-rs/scripts/agent-hooks/push-status.ps1\" -Agent deepseek_harness -State waiting_approval -Title \"DeepSeek Harness\" -Summary \"Waiting for confirmation\" -Attention -TtlSecs 600"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"C:/path/to/vibe-mote-rs/scripts/agent-hooks/push-status.ps1\" -Agent deepseek_harness -State done -Title \"DeepSeek Harness\" -Summary \"Turn finished\" -TtlSecs 120"
+          }
+        ]
+      }
+    ]
+  }
+}

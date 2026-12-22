@@ -1,0 +1,57 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"C:/path/to/vibe-mote-rs/scripts/agent-hooks/push-status.ps1\" -Agent claude_code -State thinking -Title \"Claude Code\" -Summary \"Processing prompt\" -TtlSecs 120"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"C:/path/to/vibe-mote-rs/scripts/agent-hooks/push-status.ps1\" -Agent claude_code -State tool_use -Title \"Claude Code\" -Summary \"Running tool\" -TtlSecs 300"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"C:/path/to/vibe-mote-rs/scripts/agent-hooks/push-status.ps1\" -Agent claude_code -State thinking -Title \"Claude Code\" -Summary \"Tool finished\" -TtlSecs 120"
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"C:/path/to/vibe-mote-rs/scripts/agent-hooks/push-status.ps1\" -Agent claude_code -State waiting_approval -Title \"Claude Code\" -Summary \"Waiting for confirmation or input\" -Attention -TtlSecs 600"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"C:/path/to/vibe-mote-rs/scripts/agent-hooks/push-status.ps1\" -Agent claude_code -State done -Title \"Claude Code\" -Summary \"Turn finished\" -TtlSecs 120"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -15,6 +15,12 @@ interface RemoteTransport {
      */
     fun triggerAction(presetId: String, actionId: String, stepsJson: String, hidFallback: String?)
     fun sendScroll(delta: Int)
+    fun sendMouseMove(dx: Int, dy: Int)
+    fun sendMouseButton(button: String, down: Boolean)
+    fun sendMouseClick(button: String, doubleClick: Boolean)
+    fun sendTypeText(text: String)
+    /** 直接发送一个按键宏（如 ENTER / CTRL+A），不依赖模板动作。 */
+    fun sendKey(spec: String) {}
     fun selectPreset(presetId: String, locked: Boolean)
     fun setAutoFollow(enabled: Boolean)
     fun disconnect()

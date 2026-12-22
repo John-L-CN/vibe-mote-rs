@@ -73,6 +73,7 @@ pub struct WelcomeContext {
     pub auto_follow: bool,
     pub presets: Vec<AgentPreset>,
     pub fixed_actions: Vec<vibemote_core::presets::ActionButton>,
+    pub agent_status: Option<vibemote_core::protocol::AgentStatusPayload>,
 }
 
 impl WelcomeContext {
@@ -84,6 +85,7 @@ impl WelcomeContext {
             auto_follow,
             presets,
             fixed_actions: fixed_actions(),
+            agent_status: None,
         }
     }
 }
@@ -589,6 +591,7 @@ async fn handle_connection(stream: TcpStream, addr: SocketAddr, shared: Arc<Shar
         auto_follow: ctx.auto_follow,
         presets: ctx.presets,
         fixed_actions: ctx.fixed_actions,
+        agent_status: ctx.agent_status,
     };
     if !send_server_msg(&mut sink, &welcome).await {
         shared.clear_client_if(id);

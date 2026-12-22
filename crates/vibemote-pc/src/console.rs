@@ -18,6 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Notify, Semaphore};
 use vibemote_core::presets::AgentPreset;
+use vibemote_core::protocol::{AgentStatusPayload, AGENT_STATES};
 
 const WEB_HTML: &str = include_str!("../web/index.html");
 const BASE_PORT: u16 = 18787;
@@ -57,6 +58,8 @@ pub struct Snapshot {
     pub mobile_auto_follow: bool,
     pub active_preset: String,
     pub presets: Vec<AgentPreset>,
+    /// 当前缓存的 Agent / Harness 状态（GET /api/agent/status 直接返回）。
+    pub agent_status: Option<AgentStatusPayload>,
 }
 
 pub struct Console {
@@ -114,6 +117,7 @@ impl Console {
             mobile_auto_follow: cfg.auto_follow_preset,
             active_preset: cfg.active_preset.clone(),
             presets: vibemote_core::presets::builtin_presets(),
+            agent_status: None,
         }));
         let stop = Arc::new(Notify::new());
         let st = Arc::clone(&state);
@@ -322,6 +326,40 @@ async fn bad_request(stream: &mut TcpStream, code: u16, reason: &str, msg: &str)
     write_json(stream, code, reason, &json!({ "ok": false, "error": msg })).await;
 }
 
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 解析 POST /api/agent/status 的入参：完整载荷或极简 `{"state":"...","summary":"..."}` 均可。
+fn parse_agent_status_body(body: &[u8]) -> Result<AgentStatusPayload, String> {
+    let value: Value =
+        serde_json::from_slice(body).map_err(|e| format!("Agent 状态 JSON 解析失败：{e}"))?;
+    if !value.is_object() {
+        return Err("Agent 状态必须是 JSON 对象".into());
+    }
+    let state = value
+        .get("state")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if state.is_empty() {
+        return Err("缺少 state".into());
+    }
+    if !AGENT_STATES.contains(&state.as_str()) {
+        return Err(format!(
+            "未知 state「{state}」（允许：{}）",
+            AGENT_STATES.join(" / ")
+        ));
+    }
+    let mut st: AgentStatusPayload =
+        serde_json::from_value(value).map_err(|e| format!("Agent 状态字段格式错误：{e}"))?;
+    st.normalize(now_ms());
+    Ok(st)
+}
+
 async fn handle_connection(
     mut stream: TcpStream,
     state: &Arc<Mutex<Snapshot>>,
@@ -382,6 +420,7 @@ async fn handle_connection(
                 "version": env!("CARGO_PKG_VERSION"),
                 "port": port,
                 "pid": std::process::id(),
+                "agent_status": snap.agent_status,
             });
             if let Some(logs) = maybe_logs {
                 if let Some(obj) = payload.as_object_mut() {
@@ -389,6 +428,39 @@ async fn handle_connection(
                 }
             }
             write_json(&mut stream, 200, "OK", &payload).await;
+        }
+        ("GET", "/api/agent/status") => {
+            let cached = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .agent_status
+                .clone();
+            match cached {
+                Some(st) => write_json(&mut stream, 200, "OK", &json!(st)).await,
+                None => write_json(&mut stream, 200, "OK", &Value::Null).await,
+            }
+        }
+        ("POST", "/api/agent/status") => {
+            match parse_agent_status_body(&req.body) {
+                Ok(st) => {
+                    let echo = json!(st);
+                    on_ui(UiEvent::AgentStatusPush(st));
+                    write_json(
+                        &mut stream,
+                        200,
+                        "OK",
+                        &json!({ "ok": true, "status": echo }),
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    bad_request(&mut stream, 400, "Bad Request", &e).await;
+                }
+            }
+        }
+        ("DELETE", "/api/agent/status") => {
+            on_ui(UiEvent::AgentStatusClear);
+            write_json(&mut stream, 200, "OK", &json!({ "ok": true })).await;
         }
         ("POST", "/api/config") => {
             let mut cfg: Config = match serde_json::from_slice(&req.body) {

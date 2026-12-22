@@ -312,6 +312,61 @@ pub fn encode_ascii_text(text: &str) -> Result<Vec<HidReportFrame>, String> {
     Ok(frames)
 }
 
+/// 鼠标按键名 -> HID Button 位掩码（left=0x01, right=0x02, middle=0x04）。
+pub fn mouse_button_mask(button: &str) -> Option<u8> {
+    match button.trim().to_ascii_lowercase().as_str() {
+        "left" => Some(0x01),
+        "right" => Some(0x02),
+        "middle" => Some(0x04),
+        _ => None,
+    }
+}
+
+/// 鼠标相对移动：Report ID 2 的 4 字节报告 `[buttons, dx, dy, wheel]`。
+/// dx/dy 会 clamp 到 `-127..=127`，避免超出 HID 描述符声明的逻辑范围。
+pub fn encode_mouse_move(dx: i32, dy: i32, buttons: u8) -> HidReportFrame {
+    HidReportFrame {
+        report_id: REPORT_ID_MOUSE,
+        data: vec![
+            buttons,
+            dx.clamp(-127, 127) as i8 as u8,
+            dy.clamp(-127, 127) as i8 as u8,
+            0,
+        ],
+        delay_ms: 8,
+    }
+}
+
+/// 鼠标按键按下 / 释放报告；button 仅支持 left / right / middle。
+pub fn encode_mouse_button(button: &str, down: bool) -> Option<HidReportFrame> {
+    let mask = mouse_button_mask(button)?;
+    Some(HidReportFrame {
+        report_id: REPORT_ID_MOUSE,
+        data: vec![if down { mask } else { 0 }, 0, 0, 0],
+        delay_ms: if down { 10 } else { 8 },
+    })
+}
+
+/// 鼠标单击 / 双击帧序列（按下 + 释放）。双击两轮之间间隔 40ms。
+pub fn encode_mouse_click(button: &str, double: bool) -> Option<Vec<HidReportFrame>> {
+    let mask = mouse_button_mask(button)?;
+    let make = |down: bool, delay: u16| HidReportFrame {
+        report_id: REPORT_ID_MOUSE,
+        data: vec![if down { mask } else { 0 }, 0, 0, 0],
+        delay_ms: delay,
+    };
+    if double {
+        Some(vec![
+            make(true, 10),
+            make(false, 40),
+            make(true, 10),
+            make(false, 8),
+        ])
+    } else {
+        Some(vec![make(true, 10), make(false, 8)])
+    }
+}
+
 /// 滚轮：`delta > 0` 向上，返回 Report ID 2 的 4 字节报告 `[buttons, dx, dy, wheel]`。
 pub fn encode_scroll(delta: i32) -> HidReportFrame {
     let wheel = delta.clamp(-127, 127) as i8 as u8;
@@ -540,5 +595,41 @@ mod tests {
         assert_eq!(frames.len(), 3);
         assert_eq!(frames[1].delay_ms, 10 + 120);
         assert_eq!(frames[2].report_id, 2);
+    }
+
+    #[test]
+    fn mouse_move_clamps_and_preserves_buttons() {
+        let f = encode_mouse_move(300, -999, 0x05);
+        assert_eq!(f.report_id, REPORT_ID_MOUSE);
+        assert_eq!(f.data, vec![0x05, 127, (-127i8) as u8, 0]);
+        let g = encode_mouse_move(-5, 9, 0);
+        assert_eq!(g.data, vec![0, (-5i8) as u8, 9, 0]);
+    }
+
+    #[test]
+    fn mouse_buttons_map_left_right_middle() {
+        for (name, mask) in [("left", 0x01u8), ("RIGHT", 0x02), ("Middle", 0x04)] {
+            let down = encode_mouse_button(name, true).unwrap();
+            let up = encode_mouse_button(name, false).unwrap();
+            assert_eq!(down.report_id, REPORT_ID_MOUSE);
+            assert_eq!(down.data, vec![mask, 0, 0, 0]);
+            assert_eq!(up.data, vec![0, 0, 0, 0]);
+        }
+        assert!(encode_mouse_button("back", true).is_none());
+        assert!(encode_mouse_click("nope", false).is_none());
+    }
+
+    #[test]
+    fn mouse_click_single_and_double_frame_sequences() {
+        let one = encode_mouse_click("left", false).unwrap();
+        assert_eq!(one.len(), 2);
+        assert_eq!(one[0].data[0], 0x01);
+        assert_eq!(one[1].data[0], 0x00);
+        let two = encode_mouse_click("right", true).unwrap();
+        assert_eq!(two.len(), 4);
+        assert_eq!(two[0].data[0], 0x02);
+        assert_eq!(two[1].data[0], 0x00);
+        assert_eq!(two[2].data[0], 0x02);
+        assert_eq!(two[3].data[0], 0x00);
     }
 }
