@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 默认：Deep Space OLED 深空黑 -->
+    <style name="Theme.VibeMote.DeepSpace" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">@color/ds_bg</item>
+        <item name="android:colorBackground">@color/ds_bg</item>
+        <item name="android:statusBarColor">@color/ds_bg</item>
+        <item name="android:navigationBarColor">@color/ds_bg</item>
+        <item name="android:textColorPrimary">@color/ds_text_primary</item>
+        <item name="android:textColorSecondary">@color/ds_text_secondary</item>
+        <item name="colorAccent">@color/ds_accent</item>
+        <item name="vm_background">@color/ds_bg</item>
+        <item name="vm_surface">@color/ds_surface</item>
+        <item name="vm_surface_elevated">@color/ds_surface_elevated</item>
+        <item name="vm_stroke">@color/ds_stroke</item>
+        <item name="vm_accent">@color/ds_accent</item>
+        <item name="vm_listening">@color/ds_listening</item>
+        <item name="vm_polishing">@color/ds_polishing</item>
+        <item name="vm_error">@color/ds_error</item>
+        <item name="vm_text_primary">@color/ds_text_primary</item>
+        <item name="vm_text_secondary">@color/ds_text_secondary</item>
+        <item name="vm_text_tertiary">@color/ds_text_tertiary</item>
+        <item name="vm_ripple">@color/ds_ripple</item>
+    </style>
+
+    <!-- 可选：Ceramic Light 陶瓷白 -->
+    <style name="Theme.VibeMote.CeramicLight" parent="Theme.AppCompat.Light.NoActionBar">
+        <item name="android:windowBackground">@color/cl_bg</item>
+        <item name="android:colorBackground">@color/cl_bg</item>
+        <item name="android:statusBarColor">@color/cl_bg</item>
+        <item name="android:navigationBarColor">@color/cl_bg</item>
+        <item name="android:textColorPrimary">@color/cl_text_primary</item>
+        <item name="android:textColorSecondary">@color/cl_text_secondary</item>
+        <item name="colorAccent">@color/cl_accent</item>
+        <item name="vm_background">@color/cl_bg</item>
+        <item name="vm_surface">@color/cl_surface</item>
+        <item name="vm_surface_elevated">@color/cl_surface_elevated</item>
+        <item name="vm_stroke">@color/cl_stroke</item>
+        <item name="vm_accent">@color/cl_accent</item>
+        <item name="vm_listening">@color/cl_listening</item>
+        <item name="vm_polishing">@color/cl_polishing</item>
+        <item name="vm_error">@color/cl_error</item>
+        <item name="vm_text_primary">@color/cl_text_primary</item>
+        <item name="vm_text_secondary">@color/cl_text_secondary</item>
+        <item name="vm_text_tertiary">@color/cl_text_tertiary</item>
+        <item name="vm_ripple">@color/cl_ripple</item>
+    </style>
+</resources>
