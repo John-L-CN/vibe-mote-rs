@@ -768,7 +768,7 @@ impl DaemonState {
         // “没有识别到语音”等空结果按 idle + 最近错误说明下发，与网页控制台一致。
         let phase = if self.error_hide_at.is_some() {
             "error"
-        } else if self.active {
+        } else if self.active && self.release_at.is_none() {
             "listening"
         } else if self.current.is_some() || self.pending.is_some() {
             "polishing"
@@ -1504,14 +1504,20 @@ impl DaemonState {
                                 "手机 VoiceStart 参数异常（{sample_rate} Hz / {channels} ch），按 16 kHz 单声道处理"
                             ));
                         }
-                        self.pipeline.reset();
+                        if self.current.is_none() && self.pending.is_none() {
+                            self.pipeline.reset();
+                            self.pre_roll.clear();
+                        }
                         self.on_voice_start();
+                        self.sync_mobile_state(true);
                     }
                     ClientMsg::VoiceEnd => {
                         self.on_voice_end();
+                        self.sync_mobile_state(true);
                     }
                     ClientMsg::VoiceCancel => {
                         self.on_voice_cancel();
+                        self.sync_mobile_state(true);
                     }
                     ClientMsg::ActionTrigger {
                         preset_id,

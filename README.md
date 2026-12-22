@@ -1,4 +1,4 @@
-# VibeMote RS v0.3.0
+# VibeMote RS v0.0.1
 
 把 **Google TV / Chromecast 蓝牙遥控器** 和 **旧 Android 手机（5.0+）** 变成 Windows 上的 Vibe Coding 语音/快捷控制台。
 
@@ -29,7 +29,7 @@
 
 ```text
 vibe-mote-rs/
-├── Cargo.toml                         # Cargo Workspace（version 0.3.0, edition 2021, MIT）
+├── Cargo.toml                         # Cargo Workspace（version 0.0.1, edition 2021, MIT）
 ├── README.md
 ├── scripts/
 │   ├── build-android-rust.ps1         # Windows 一键交叉编译 Android .so（cargo-ndk, API 21）
@@ -84,7 +84,7 @@ vibe-mote-rs/
 | 3 | `chatgpt` · ChatGPT | 对话与写作 | 新对话 `Ctrl+Shift+O`、复制回复 `Ctrl+Shift+C`、侧边栏 `Ctrl+Shift+S`、换行 `Shift+Enter`、`继续`+Enter、刷新 `Ctrl+R` |
 | 4 | `gemini` · Gemini | Gemini Web / CLI | 上标签 `Ctrl+PageUp`、下标签 `Ctrl+PageDown`、`/clear`+Enter、`/compress`+Enter、`继续，给出完整实现`+Enter、新对话 `Ctrl+L` |
 | 5 | `antigravity` · Antigravity | Google Antigravity | 对话 `Ctrl+L`、编辑 `Ctrl+I`、接受变更 `Ctrl+Enter`、命令面板 `Ctrl+Shift+P`、切终端 `` Ctrl+` ``、`继续`+Enter |
-| 6 | `deepseek_harness` · DeepSeekRuntime | DeepSeekRuntime / DSH | `/compact`+Enter、`/clear`+Enter、中断 `Ctrl+C`、上标签 `Ctrl+PageUp`、下标签 `Ctrl+PageDown`、`继续`+Enter |
+| 6 | `deepseek_harness` · DeepSeek | DeepSeek / DSH | `/compact`+Enter、`/clear`+Enter、中断 `Ctrl+C`、上标签 `Ctrl+PageUp`、下标签 `Ctrl+PageDown`、`继续`+Enter |
 | 7 | `qoder` · Qoder | AI 编程 IDE | AI Chat `Ctrl+L`、Agent `Ctrl+I`、行内生成 `Ctrl+K`、全部接受 `Ctrl+Enter`、侧边栏 `Ctrl+B`、切终端 `` Ctrl+` `` |
 | 8 | `zcode` · ZCode | ZCode AI 编辑器 | AI 面板 `Ctrl+L`、行内编辑 `Ctrl+K`、确认变更 `Ctrl+Enter`、切终端 `` Ctrl+` ``、上一项 `Ctrl+[`、下一项 `Ctrl+]` |
 | 9 | `kimicode` · KimiCode | Kimi 编程助手 | 切模式 `Shift+Tab`、`/compact`+Enter、`/clear`+Enter、`/reset`+Enter、中断 `Ctrl+C`、上条历史 `Up` |
@@ -245,6 +245,7 @@ vibe-mote-rs.exe --version
 
 ## 更新记录
 
+- **v0.0.1（2026-12-23）**：首个 Windows + Android 双端发布版（基于 v0.3.0 内部基线）——补齐 Android 14+ `connectedDevice` 前台服务权限与降级；修复惯性滚轮回弹动画；修复手机连续语音缓冲误清与 `polishing` 状态回推；第 6 套模板统一为 `DeepSeek`（保留 `DeepSeekRuntime` 关键词兼容）；清理临时构建日志。
 - **v0.3.0（2026-12-23）**：双端 Rust 架构升级（Phase 0–5）——Cargo Workspace + 双端共享 `vibemote-core`（协议 / 12 套 Agent 预设 / HID 复合编码 / PCM16 分帧）；PC 端 `DaemonState` 统一语音与动作状态机、手机 WiFi/USB WebSocket 服务端（PIN/Token 鉴权、UDP 自动发现、有界音频队列）、前景窗口自动跟随、网页控制台「手机遥控」页；Android 原生核心库（同步 WS 客户端、指数退避重连、10s 心跳 RTT、JNI 桥）与 minSdk 21 的 Kotlin App（Deep Space / Ceramic Light 双主题、Bento 矩阵 + 滚轮条 + 语音主场、WiFi/USB 与蓝牙 HID 双模式、防烧屏暗屏、前台保活、卡片轻编辑）。
 - v0.2.2（2026-12-22）：统一事件循环零待机轮询（0% 待机 CPU）；ASR 收尾阶段节流与回包处理；Grapheme diff 上屏；BLE 事件驱动断线检测；USBPcap 热启停与严格校验；异步控制台 + `log_seq` 增量日志轮询；Error 静止帧停定时器 + 自绘 5 状态托盘图标。
 - v0.2.1（2026-12-21）：修复连续说话上一段收尾被新按键取消导致内容丢失；松手后多收 180 ms 尾巴音频；空白识别不再闪红；服务端提前结束且有文字时自动续接聆听。

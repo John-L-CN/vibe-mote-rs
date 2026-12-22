@@ -44,6 +44,7 @@ class ScrollStripView @JvmOverloads constructor(
     private var lastY = 0f
     private var accum = 0f
     private var dragging = false
+    private var settleAnimator: ValueAnimator? = null
     private val stepPx = context.dp(13f)
 
     override fun onDraw(canvas: Canvas) {
@@ -68,6 +69,8 @@ class ScrollStripView @JvmOverloads constructor(
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                settleAnimator?.cancel()
+                settleAnimator = null
                 dragging = true
                 lastY = event.y
                 accum = 0f
@@ -114,16 +117,27 @@ class ScrollStripView @JvmOverloads constructor(
     }
 
     private fun animateThumbBack() {
+        settleAnimator?.cancel()
         val start = thumbOffset
-        if (abs(start) < 0.5f) return
-        ValueAnimator.ofFloat(start, 0f).apply {
+        if (abs(start) < 0.5f) {
+            settleAnimator = null
+            return
+        }
+        val animator = ValueAnimator.ofFloat(start, 0f).apply {
             duration = 160
             interpolator = OvershootInterpolator(1.8f)
             addUpdateListener {
                 thumbOffset = it.animatedValue as Float
                 invalidate()
             }
-            start()
         }
+        settleAnimator = animator
+        animator.start()
+    }
+
+    override fun onDetachedFromWindow() {
+        settleAnimator?.cancel()
+        settleAnimator = null
+        super.onDetachedFromWindow()
     }
 }

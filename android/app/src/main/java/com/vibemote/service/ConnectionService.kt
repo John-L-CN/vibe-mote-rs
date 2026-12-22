@@ -13,6 +13,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.vibemote.R
@@ -27,6 +28,7 @@ import com.vibemote.ui.MainActivity
  */
 class ConnectionService : Service() {
     companion object {
+        private const val TAG = "ConnectionService"
         const val CHANNEL_ID = "vibemote_connection"
         const val NOTIF_ID = 18788
         const val ACTION_UPDATE = "com.vibemote.action.UPDATE"
@@ -83,7 +85,14 @@ class ConnectionService : Service() {
         val text = intent?.getStringExtra(EXTRA_TEXT) ?: "VibeMote 手机遥控保活中"
         try {
             startForeground(NOTIF_ID, buildNotification(text))
-        } catch (_: Throwable) {
+        } catch (e: SecurityException) {
+            Log.w(TAG, "startForeground denied, stopping service: ${e.message}")
+            stopSelf()
+            return START_NOT_STICKY
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "startForeground failed, stopping service: ${e.message}")
+            stopSelf()
+            return START_NOT_STICKY
         }
         return START_STICKY
     }
