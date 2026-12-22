@@ -764,11 +764,9 @@ impl DaemonState {
         if !broadcaster.is_connected() {
             return;
         }
-        let phase = if self.mobile_error.is_some()
-            && !self.active
-            && self.current.is_none()
-            && self.pending.is_none()
-        {
+        // 仅真正的识别错误（error_hide_at 倒计时中）才进入 error 态；
+        // “没有识别到语音”等空结果按 idle + 最近错误说明下发，与网页控制台一致。
+        let phase = if self.error_hide_at.is_some() {
             "error"
         } else if self.active {
             "listening"

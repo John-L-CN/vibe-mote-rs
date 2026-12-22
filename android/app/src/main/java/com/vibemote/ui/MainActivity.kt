@@ -177,6 +177,8 @@ class MainActivity : AppCompatActivity(), RustCallback {
 
         presetChip.setOnClickListener { showPresetSheet() }
         settingsBtn.setOnClickListener { showSettingsSheet() }
+        // 设置图标 VectorDrawable 为白色描边，浅色主题下需按主文字色重新着色
+        settingsBtn.setColorFilter(palette.textPrimary)
         modeLabel.setOnClickListener { openConnectSheet(0) }
         rttLabel.setOnClickListener { openConnectSheet(0) }
         statusDot.setOnClickListener { openConnectSheet(0) }
@@ -226,7 +228,10 @@ class MainActivity : AppCompatActivity(), RustCallback {
             "wifi", "usb" -> {
                 val token = ConnectionPrefs.token(this)
                 if (token.isNotEmpty() || saved.pin.isNotEmpty()) {
-                    connectWifiInternal(saved.host, saved.port, saved.pin, saved.isUsb, silent = true)
+                    connectWifiInternal(
+                        saved.host, saved.port, saved.pin, saved.isUsb,
+                        silent = true, preferToken = true
+                    )
                 }
             }
             "bt" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && hasBtPermission()) {
@@ -421,15 +426,30 @@ class MainActivity : AppCompatActivity(), RustCallback {
         ).show(tab)
     }
 
-    private fun connectWifiInternal(host: String, port: Int, pin: String, isUsb: Boolean, silent: Boolean) {
+    private fun connectWifiInternal(
+        host: String,
+        port: Int,
+        pin: String,
+        isUsb: Boolean,
+        silent: Boolean,
+        preferToken: Boolean = false
+    ) {
         switchToWifiTransport(if (isUsb) "USB" else "WiFi")
         val t = wifiTransport ?: return
-        val token = if (pin.isNotEmpty()) "" else ConnectionPrefs.token(this)
-        ConnectionPrefs.save(this, host, port, pin, isUsb, if (isUsb) "usb" else "wifi")
+        val savedToken = ConnectionPrefs.token(this)
+        val useSavedToken = savedToken.isNotEmpty() && (preferToken || pin.isEmpty())
+        val effectiveToken = if (useSavedToken) savedToken else ""
+        val effectivePin = if (useSavedToken) "" else pin
+        // 保存最近一次连接参数（手动输入过配对码时保留配对码，供 Token 失效后回退）
+        ConnectionPrefs.save(
+            this, host, port,
+            if (preferToken && pin.isNotEmpty()) pin else effectivePin,
+            isUsb, if (isUsb) "usb" else "wifi"
+        )
         if (!silent) toast("正在连接 $host:$port …")
         connectedState = "connecting"
         updateConnectionUi()
-        t.connect(host, port, pin, token, Build.MODEL ?: "Android", isUsb)
+        t.connect(host, port, effectivePin, effectiveToken, Build.MODEL ?: "Android", isUsb)
     }
 
     private fun switchToWifiTransport(label: String) {
@@ -442,11 +462,20 @@ class MainActivity : AppCompatActivity(), RustCallback {
         isBtMode = false
         wifiModeLabel = label
         if (wifiTransport == null) {
-            wifiTransport = WifiUsbTransport(label) { level ->
-                runOnUiThread {
-                    if (::voiceDeck.isInitialized) voiceDeck.setLevel(level)
+            wifiTransport = WifiUsbTransport(
+                label,
+                { level ->
+                    runOnUiThread {
+                        if (::voiceDeck.isInitialized) voiceDeck.setLevel(level)
+                    }
+                },
+                { err ->
+                    runOnUiThread {
+                        toast(err)
+                        if (voiceActive) stopVoiceFromUi(true) else voiceDeck.clearLock()
+                    }
                 }
-            }
+            )
         }
         transport = wifiTransport
         if (::voiceDeck.isInitialized) voiceDeck.mode = voiceMode
@@ -622,6 +651,11 @@ class MainActivity : AppCompatActivity(), RustCallback {
         updateConnectionUi()
     }
 
+    private fun jsonStr(obj: JSONObject, key: String, fallback: String = ""): String {
+        if (obj.isNull(key)) return fallback
+        return obj.optString(key, fallback)
+    }
+
     override fun onServerMessage(json: String) {
         val obj = try {
             JSONObject(json)
@@ -630,7 +664,7 @@ class MainActivity : AppCompatActivity(), RustCallback {
         }
         when (obj.optString("type")) {
             "welcome" -> {
-                ConnectionPrefs.saveToken(this, obj.optString("token"))
+                ConnectionPrefs.saveToken(this, jsonStr(obj, "token"))
                 val p = AgentPreset.listFromJson(obj.optJSONArray("presets"))
                 if (p.isNotEmpty()) {
                     presets = LocalOverrides.apply(this, p)
@@ -640,13 +674,13 @@ class MainActivity : AppCompatActivity(), RustCallback {
                     fixedActions = fx
                     renderFixedRow()
                 }
-                val ap = obj.optString("active_preset")
+                val ap = jsonStr(obj, "active_preset")
                 if (ap.isNotEmpty() && presets.any { it.id == ap }) activePresetId = ap
                 autoFollow = obj.optBoolean("auto_follow", autoFollow)
                 lockedPreset = false
                 renderPreset()
                 updateConnectionServiceText()
-                val serverName = obj.optString("host_name").ifBlank { hostLabel }
+                val serverName = jsonStr(obj, "host_name").ifBlank { hostLabel }
                 toast("已连接电脑：$serverName")
             }
             "presets_updated" -> {
@@ -657,8 +691,8 @@ class MainActivity : AppCompatActivity(), RustCallback {
                 }
             }
             "preset_changed" -> {
-                val id = obj.optString("preset_id")
-                val reason = obj.optString("reason")
+                val id = jsonStr(obj, "preset_id")
+                val reason = jsonStr(obj, "reason")
                 if (id.isNotEmpty() && presets.any { it.id == id }) {
                     activePresetId = id
                     if (reason == "manual") lockedPreset = true
@@ -666,14 +700,14 @@ class MainActivity : AppCompatActivity(), RustCallback {
                     renderPreset()
                     if (reason == "auto_follow") {
                         val name = presets.firstOrNull { it.id == id }?.name ?: id
-                        val title = obj.optString("window_title")
+                        val title = jsonStr(obj, "window_title")
                         toast("自动跟随：$name${if (title.isNotBlank()) "（$title）" else ""}")
                     }
                 }
             }
             "state" -> handleServerState(obj)
             "auth_error" -> {
-                val msg = obj.optString("message").ifBlank { "配对失败" }
+                val msg = jsonStr(obj, "message").ifBlank { "配对失败" }
                 toast("配对失败：$msg")
                 connectedState = "auth_failed"
                 updateConnectionUi()
@@ -683,10 +717,10 @@ class MainActivity : AppCompatActivity(), RustCallback {
 
     private fun handleServerState(obj: JSONObject) {
         if (!::subtitleText.isInitialized) return
-        val phase = obj.optString("phase", "idle")
-        val partial = obj.optString("partial", "")
-        val finalText = obj.optString("final_text", "")
-        val error = obj.optString("error", "")
+        val phase = jsonStr(obj, "phase", "idle")
+        val partial = jsonStr(obj, "partial")
+        val finalText = jsonStr(obj, "final_text")
+        val error = jsonStr(obj, "error")
         val level = obj.optDouble("level", 0.0).toFloat().coerceIn(0f, 1f)
         when (phase) {
             "listening" -> {
@@ -917,7 +951,21 @@ class MainActivity : AppCompatActivity(), RustCallback {
         return super.dispatchKeyEvent(event)
     }
 
+    private var wakeGestureActive = false
+
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        // 暗屏瞬醒的首次触摸必须被完全消费，避免抬手时误触底层动作卡
+        if (idleDimmer?.isDimmed == true) {
+            idleDimmer?.onUserInteraction()
+            wakeGestureActive = true
+            return true
+        }
+        if (wakeGestureActive) {
+            if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+                wakeGestureActive = false
+            }
+            return true
+        }
         idleDimmer?.onUserInteraction()
         return super.dispatchTouchEvent(ev)
     }
@@ -939,6 +987,11 @@ class MainActivity : AppCompatActivity(), RustCallback {
             ConnectionPrefs.markDisconnected(this)
         }
         super.onDestroy()
+    }
+
+    /** Bottom Sheet / Dialog 显隐通知：打开期间暂停防烧屏暗屏计时，关闭后重新计时 60 秒。 */
+    fun onSheetVisibilityChanged(visible: Boolean) {
+        idleDimmer?.setPaused(visible)
     }
 
     fun toast(msg: String) {

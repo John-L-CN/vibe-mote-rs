@@ -232,6 +232,7 @@ vibe-mote-rs.exe --version
 
 ## 已知注意事项
 
+- **Windows 防火墙 / 局域网接入**：手机 WiFi 模式下需允许 `vibe-mote-rs.exe` 入站 TCP `18788`（WebSocket）与 UDP `18789`（自动发现），且手机与 PC 同一网段；Windows 网络为「公用」时默认拦截入站。建议仅放行本地子网（RemoteAddress `LocalSubnet`）+ 该程序路径；USB `adb reverse` 走回环，不受影响。
 - **USBPcap**：普通按键接管需安装 [USBPcap](https://desowin.org/usbpcap/) 并重启；未安装不影响语音功能。
 - **输入框焦点**：松手上屏替换依赖仍聚焦语音前输入框；中途切走窗口会自动停止退格避免误删其他窗口内容。
 - **权限**：手机端首次语音需要 `RECORD_AUDIO` 运行时权限；Android 12+ 使用蓝牙 HID 需要 `BLUETOOTH_CONNECT` 权限；Android 9 以下无法使用蓝牙 HID 免上位机模式。

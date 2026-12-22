@@ -106,7 +106,8 @@ pub fn local_ipv4_addrs() -> Vec<String> {
             if sock.connect(target).is_ok() {
                 if let Ok(addr) = sock.local_addr() {
                     if let IpAddr::V4(v4) = addr.ip() {
-                        if !v4.is_loopback() && !v4.is_unspecified() {
+                        // 只返回局域网私网地址：排除 Clash TUN fake-ip（198.18.0.0/15）等虚拟接口
+                        if v4.is_private() && !v4.is_loopback() && !v4.is_unspecified() {
                             let s = v4.to_string();
                             if !out.contains(&s) {
                                 out.push(s);
@@ -593,14 +594,6 @@ async fn handle_connection(stream: TcpStream, addr: SocketAddr, shared: Arc<Shar
         shared.clear_client_if(id);
         return;
     }
-    logging::info(&format!(
-        "手机已连接：{device_name}（{addr_s}，版本 {}）",
-        if client_version.is_empty() {
-            "未知"
-        } else {
-            &client_version
-        }
-    ));
     shared.emit(MobileEvent::Connected {
         id,
         device_name: device_name.clone(),
@@ -671,7 +664,6 @@ async fn handle_connection(stream: TcpStream, addr: SocketAddr, shared: Arc<Shar
         }
     };
     if was_current {
-        logging::info(&format!("手机已断开：{device_name}"));
         shared.emit(MobileEvent::Disconnected { id, device_name });
     }
     let _ = sink.close().await;

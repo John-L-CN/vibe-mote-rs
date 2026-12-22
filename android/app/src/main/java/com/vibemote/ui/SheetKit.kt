@@ -73,6 +73,13 @@ internal fun createBottomSheet(
         val dm = activity.resources.displayMetrics
         setLayout(ViewGroup.LayoutParams.MATCH_PARENT, (dm.heightPixels * heightFraction).toInt())
     }
+    // Sheet 在独立 Window 中，期间暂停 Activity 防烧屏暗屏计时
+    dialog.setOnShowListener {
+        (activity as? MainActivity)?.onSheetVisibilityChanged(true)
+    }
+    dialog.setOnDismissListener {
+        (activity as? MainActivity)?.onSheetVisibilityChanged(false)
+    }
     // 顶部拖动条
     val handle = View(activity).apply {
         background = activity.roundedBg(palette.stroke, 3f)

@@ -10,7 +10,8 @@ import com.vibemote.bridge.RustCore
  */
 class WifiUsbTransport(
     initialMode: String,
-    private val onLevel: (Float) -> Unit
+    private val onLevel: (Float) -> Unit,
+    private val onMicError: (String) -> Unit = {}
 ) : RemoteTransport {
     @Volatile
     var currentMode: String = initialMode
@@ -19,7 +20,7 @@ class WifiUsbTransport(
     override val modeLabel: String
         get() = currentMode
 
-    private val mic = MicStreamer(onLevel)
+    private val mic = MicStreamer(onLevel, onMicError)
     @Volatile
     private var lastArgs: ConnectionPrefs.Args? = null
 
