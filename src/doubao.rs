@@ -51,6 +51,9 @@ pub const APP_NAME: &str = "oime";
 pub const CHANNEL: &str = "official";
 pub const VERSION_CODE: &str = "100510012";
 pub const VERSION_NAME: &str = "1.5.10";
+/// Android 1.5.10 (`IAsr.java:98`) 与 Windows `ImeService.exe` 双端硬编码的主 ASR appKey，
+/// 路由到旗舰三遍复核集群（`lastpkt_threepass_latency` + `nonstream_result` + `deep_text_format`）。
+pub const ASR_APP_KEY: &str = "OrnqKvSSrs";
 
 pub const USER_AGENT: &str = "com.bytedance.android.doubaoime/100510012 (Linux; U; Android 16; en_US; Pixel 7 Pro; Build/BP2A.250605.031.A2; Cronet/TTNetVersion:94cf429a 2025-11-17 QuicVersion:1f89f732 2025-05-08)";
 /// md5("body=null").to_uppercase()
@@ -63,6 +66,10 @@ const FRAME_STATE_FIRST: u32 = 1;
 const FRAME_STATE_MIDDLE: u32 = 3;
 const FRAME_STATE_LAST: u32 = 9;
 const ORGANIZE_SCENE: i64 = 6;
+/// `VoiceDdcMode.LIGHT`（豆包输入法默认口语顺滑模式）
+const DDC_MODE_LIGHT: i64 = 1;
+const END_SMOOTH_WINDOW_MS: i64 = 800;
+const SHOW_PUNC_TYPE_ALL: i64 = 4;
 
 // ============================================================ 小工具
 fn now_ms() -> i64 {
@@ -158,6 +165,9 @@ pub struct Creds {
     pub openudid: String,
     pub clientudid: String,
     pub token: String,
+    /// `settings/v3` 下发的 `asr_config.asr_params`（含云端动态 `brand_words` 热词表等）
+    #[serde(default)]
+    pub asr_params: String,
     #[serde(default)]
     pub saved_at: i64,
 }
@@ -173,7 +183,8 @@ pub fn load_creds(path: &Path) -> Option<Creds> {
         .get("token")
         .and_then(|x| x.as_str())
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())?;
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| ASR_APP_KEY.to_string());
     let sget = |a: &str, b: &str| -> String {
         v.get(a)
             .or_else(|| v.get(b))
@@ -191,6 +202,7 @@ pub fn load_creds(path: &Path) -> Option<Creds> {
         openudid: sget("openudid", "openudid"),
         clientudid: sget("clientudid", "clientudid"),
         token,
+        asr_params: sget("asr_params", "asrParams"),
         saved_at: v.get("saved_at").and_then(|x| x.as_i64()).unwrap_or(0),
     })
 }
@@ -315,13 +327,18 @@ fn register_device(agent: &ureq::Agent) -> Result<Creds, String> {
         cdid,
         openudid,
         clientudid,
-        token: String::new(),
+        token: ASR_APP_KEY.to_string(),
+        asr_params: String::new(),
         saved_at: 0,
     })
 }
 
-/// 用 settings 接口取 `asr_config.app_key`（就是 ASR token）。
-fn fetch_token(agent: &ureq::Agent, device_id: &str, cdid: &str) -> Result<String, String> {
+/// 用 settings 接口拉取 `asr_config`：提取云端动态热词 `asr_params`（与备用 `app_key`）。
+fn fetch_asr_settings(
+    agent: &ureq::Agent,
+    device_id: &str,
+    cdid: &str,
+) -> Result<(String, String), String> {
     let q = qs(&[
         ("device_platform", "android".into()),
         ("os", "android".into()),
@@ -346,19 +363,66 @@ fn fetch_token(agent: &ureq::Agent, device_id: &str, cdid: &str) -> Result<Strin
         ],
         "body=null",
     )?;
-    v.pointer("/data/settings/asr_config/app_key")
+    let app_key = v
+        .pointer("/data/settings/asr_config/app_key")
         .and_then(|x| x.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "豆包 ASR token 获取失败：响应里没有 app_key".to_string())
+        .unwrap_or_else(|| ASR_APP_KEY.to_string());
+    let asr_params = v
+        .pointer("/data/settings/asr_config/asr_params")
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    Ok((app_key, asr_params))
 }
 
 fn register_and_fetch(agent: &ureq::Agent, path: &Path) -> Result<Creds, String> {
     let mut c = register_device(agent)?;
-    c.token = fetch_token(agent, &c.device_id, &c.cdid)?;
+    if let Ok((_app_key, asr_params)) = fetch_asr_settings(agent, &c.device_id, &c.cdid) {
+        c.asr_params = asr_params;
+    }
+    c.token = ASR_APP_KEY.to_string();
     c.saved_at = now_ms() / 1000;
     save_creds(path, &c)?;
     Ok(c)
+}
+
+fn build_deep_text_param(creds: &Creds) -> String {
+    let iid = if creds.install_id.is_empty() {
+        "0".to_string()
+    } else {
+        creds.install_id.clone()
+    };
+    let cdid = if creds.cdid.is_empty() {
+        new_uuid()
+    } else {
+        creds.cdid.clone()
+    };
+    qs(&[
+        ("aid", AID.into()),
+        ("device_id", creds.device_id.clone()),
+        ("iid", iid.clone()),
+        ("install_id", iid),
+        ("device_platform", "android".into()),
+        ("os", "android".into()),
+        ("os_api", "34".into()),
+        ("os_version", "16".into()),
+        ("device_type", "Pixel 7 Pro".into()),
+        ("device_brand", "google".into()),
+        ("resolution", "1080*2400".into()),
+        ("dpi", "420".into()),
+        ("language", "zh".into()),
+        ("ac", "wifi".into()),
+        ("ssmix", "a".into()),
+        ("version_code", VERSION_CODE.into()),
+        ("version_name", VERSION_NAME.into()),
+        ("update_version_code", VERSION_CODE.into()),
+        ("manifest_version_code", VERSION_CODE.into()),
+        ("channel", CHANNEL.into()),
+        ("app_name", APP_NAME.into()),
+        ("cdid", cdid),
+    ])
 }
 
 // ============================================================ Protobuf 最小编解码
@@ -498,14 +562,34 @@ fn decode_response(data: &[u8]) -> Result<AsrResp, DErr> {
 }
 
 // ============================================================ 结果解析
-/// 从 result_json 取 (最新全文, 是否终态)。
-fn parse_result_json(raw: &str) -> Option<(String, bool)> {
+struct ParsedResult {
+    text: String,
+    is_final: bool,
+    deep_format_delta: Option<String>,
+    deep_format_completed: Option<String>,
+    deep_format_no_rewrite: bool,
+}
+
+/// 从 result_json 取主识别文本、终态标记以及流内 `deep_text_format`（智能整理）事件。
+///
+/// 注意：`OrnqKvSSrs` 旗舰集群的 `results[]` 通常包含 2 条元素（`results[0]` 带标点展示/流内整理，
+/// `results[1]` 为原始流式或 `extra.nonstream_result=true` 复核结果），绝不能拼接所有元素，
+/// 否则整句话会重复两遍。
+fn parse_result_json(raw: &str) -> Option<ParsedResult> {
     let v: Value = serde_json::from_str(raw).ok()?;
     let results = v.get("results")?.as_array()?;
     if results.is_empty() {
-        return Some((String::new(), false));
+        return Some(ParsedResult {
+            text: String::new(),
+            is_final: false,
+            deep_format_delta: None,
+            deep_format_completed: None,
+            deep_format_no_rewrite: false,
+        });
     }
-    let mut text = String::new();
+
+    let mut nonstream_text: Option<&str> = None;
+    let mut primary_text: Option<&str> = None;
     let mut is_interim = true;
     let mut vad_finished = false;
     let mut nonstream = v
@@ -513,10 +597,28 @@ fn parse_result_json(raw: &str) -> Option<(String, bool)> {
         .and_then(|e| e.get("nonstream_result"))
         .and_then(|x| x.as_bool())
         .unwrap_or(false);
+    let mut deep_format_delta: Option<String> = None;
+    let mut deep_format_completed: Option<String> = None;
+    let mut deep_format_no_rewrite = false;
+
     for item in results {
-        if let Some(t) = item.get("text").and_then(|x| x.as_str()) {
-            if !t.is_empty() {
-                text.push_str(t);
+        let t = item
+            .get("text")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty());
+        let item_nonstream = item
+            .pointer("/extra/nonstream_result")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        if item_nonstream {
+            nonstream = true;
+            if let Some(s) = t {
+                nonstream_text = Some(s);
+            }
+        }
+        if primary_text.is_none() {
+            if let Some(s) = t {
+                primary_text = Some(s);
             }
         }
         if item.get("is_interim").and_then(|x| x.as_bool()) == Some(false) {
@@ -529,15 +631,49 @@ fn parse_result_json(raw: &str) -> Option<(String, bool)> {
         {
             vad_finished = true;
         }
-        if item
-            .pointer("/extra/nonstream_result")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false)
+        if let Some(ev) = item
+            .pointer("/extra/deep_text_format_event")
+            .and_then(|x| x.as_str())
         {
-            nonstream = true;
+            if let Some(data_str) = item
+                .pointer("/extra/deep_text_format_data")
+                .and_then(|x| x.as_str())
+            {
+                if let Ok(dj) = serde_json::from_str::<Value>(data_str) {
+                    if dj.get("no_rewrite").and_then(|x| x.as_bool()) == Some(true) {
+                        deep_format_no_rewrite = true;
+                    }
+                    if let Some(content) = dj
+                        .get("content")
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        match ev {
+                            "scene.completed" => deep_format_completed = Some(content.to_string()),
+                            "scene.delta" => deep_format_delta = Some(content.to_string()),
+                            _ => {}
+                        }
+                    }
+                }
+            }
         }
     }
-    Some((text, nonstream || (!is_interim && vad_finished)))
+
+    let text = nonstream_text.or(primary_text).unwrap_or("").to_string();
+    Some(ParsedResult {
+        text,
+        is_final: nonstream || (!is_interim && vad_finished),
+        deep_format_delta,
+        deep_format_completed,
+        deep_format_no_rewrite,
+    })
+}
+
+struct Transcribed {
+    raw: String,
+    inline_organized: Option<String>,
+    inline_no_rewrite: bool,
 }
 
 struct RecvState {
@@ -548,6 +684,10 @@ struct RecvState {
     current: String,
     /// 当前句是否已收到终态（is_final / vad_finished / nonstream_result）
     current_finalized: bool,
+    /// 服务端流内 `deep_text_format` 返回的整理文本（单句场景可直接免去二次 HTTP 往返）
+    deep_format_text: Option<String>,
+    /// 服务端流内 `deep_text_format` 明确返回 `no_rewrite: true`
+    deep_format_no_rewrite: bool,
     finished: bool,
     error: Option<DErr>,
 }
@@ -574,6 +714,8 @@ impl RecvState {
             committed: String::new(),
             current: String::new(),
             current_finalized: false,
+            deep_format_text: None,
+            deep_format_no_rewrite: false,
             finished: false,
             error: None,
         }
@@ -624,7 +766,20 @@ impl RecvState {
             _ => {}
         }
         if !r.result_json.is_empty() {
-            if let Some((text, is_final)) = parse_result_json(&r.result_json) {
+            if let Some(parsed) = parse_result_json(&r.result_json) {
+                if parsed.deep_format_no_rewrite {
+                    self.deep_format_no_rewrite = true;
+                }
+                if let Some(c) = parsed.deep_format_completed {
+                    self.deep_format_text = Some(c);
+                } else if let Some(d) = parsed.deep_format_delta {
+                    // 仅在未收到 completed 时保留 delta 累积/最新内容
+                    if self.deep_format_text.is_none() {
+                        self.deep_format_text = Some(d);
+                    }
+                }
+                let text = parsed.text;
+                let is_final = parsed.is_final;
                 if !text.is_empty() {
                     // 若服务端下发了包含已封存前缀的整段复核结果，避免重复拼接
                     if !self.committed.is_empty() && text.starts_with(&self.committed) {
@@ -640,6 +795,8 @@ impl RecvState {
                             self.committed.push_str(&self.current);
                             self.current = text;
                             self.current_finalized = false;
+                            self.deep_format_text = None;
+                            self.deep_format_no_rewrite = false;
                         } else if !self.current.is_empty()
                             && ends_with_sentence_punct(&self.current)
                             && !shares_prefix(&self.current, &text)
@@ -649,6 +806,8 @@ impl RecvState {
                             self.committed.push_str(&self.current);
                             self.current = text;
                             self.current_finalized = true;
+                            self.deep_format_text = None;
+                            self.deep_format_no_rewrite = false;
                         } else {
                             // 同一句的二 pass / 三 pass 终态修订
                             self.current = text;
@@ -665,6 +824,8 @@ impl RecvState {
                             && !shares_prefix(&self.current, &text)
                         {
                             self.committed.push_str(&self.current);
+                            self.deep_format_text = None;
+                            self.deep_format_no_rewrite = false;
                         }
                         self.current = text;
                         self.current_finalized = is_final;
@@ -678,6 +839,22 @@ impl RecvState {
 
     fn text(&self) -> String {
         self.full_text().trim().to_string()
+    }
+
+    fn into_transcribed(self) -> Transcribed {
+        let raw = self.text();
+        // 仅当整段只有单句（committed 为空）时直接采用流内 deep_text_format；
+        // 多句累积时回退整段 HTTP text_organization，避免只润色了最后一句。
+        let (inline_organized, inline_no_rewrite) = if self.committed.is_empty() {
+            (self.deep_format_text, self.deep_format_no_rewrite)
+        } else {
+            (None, false)
+        };
+        Transcribed {
+            raw,
+            inline_organized,
+            inline_no_rewrite,
+        }
     }
 }
 
@@ -741,21 +918,34 @@ impl DoubaoClient {
         if !force {
             let mut guard = self.creds.lock().unwrap();
             if let Some(c) = guard.as_ref() {
-                return Ok(c.clone());
-            }
-            if let Some(c) = load_creds(&self.creds_path) {
-                *guard = Some(c.clone());
-                return Ok(c);
+                if !c.asr_params.is_empty() {
+                    return Ok(c.clone());
+                }
+            } else if let Some(c) = load_creds(&self.creds_path) {
+                if !c.asr_params.is_empty() {
+                    *guard = Some(c.clone());
+                    return Ok(c);
+                }
             }
         }
         let _reg = self.register_lock.lock().unwrap();
         if !force {
-            let mut guard = self.creds.lock().unwrap();
-            if let Some(c) = guard.as_ref() {
-                return Ok(c.clone());
-            }
-            if let Some(c) = load_creds(&self.creds_path) {
-                *guard = Some(c.clone());
+            let existing = {
+                let guard = self.creds.lock().unwrap();
+                guard.clone().or_else(|| load_creds(&self.creds_path))
+            };
+            if let Some(mut c) = existing {
+                if c.asr_params.is_empty() && !c.device_id.is_empty() {
+                    if let Ok((_app_key, asr_params)) =
+                        fetch_asr_settings(&self.agent, &c.device_id, &c.cdid)
+                    {
+                        c.asr_params = asr_params;
+                        c.token = ASR_APP_KEY.to_string();
+                        c.saved_at = now_ms() / 1000;
+                        let _ = save_creds(&self.creds_path, &c);
+                    }
+                }
+                *self.creds.lock().unwrap() = Some(c.clone());
                 return Ok(c);
             }
         }
@@ -764,7 +954,7 @@ impl DoubaoClient {
         Ok(c)
     }
 
-    /// 优先沿用已有 device_id 刷新 ASR token；仅当刷新失败或无 device_id 时才重新注册设备。
+    /// 优先沿用已有 device_id 刷新云端 `asr_params`；仅当刷新失败或无 device_id 时才重新注册设备。
     pub fn refresh_token(&self) -> Result<Creds, String> {
         let _reg = self.register_lock.lock().unwrap();
         let existing = {
@@ -773,8 +963,11 @@ impl DoubaoClient {
         };
         if let Some(mut c) = existing {
             if !c.device_id.is_empty() {
-                if let Ok(tok) = fetch_token(&self.agent, &c.device_id, &c.cdid) {
-                    c.token = tok;
+                if let Ok((_app_key, asr_params)) =
+                    fetch_asr_settings(&self.agent, &c.device_id, &c.cdid)
+                {
+                    c.token = ASR_APP_KEY.to_string();
+                    c.asr_params = asr_params;
                     c.saved_at = now_ms() / 1000;
                     let _ = save_creds(&self.creds_path, &c);
                     *self.creds.lock().unwrap() = Some(c.clone());
@@ -1020,10 +1213,14 @@ impl StreamSession {
             res = self.transcribe_async(&creds).await;
         }
 
+        let mut inline_organized: Option<String> = None;
+        let mut inline_no_rewrite = false;
         match res {
             Ok(t) => {
-                raw = t;
+                raw = t.raw;
                 final_text = raw.clone();
+                inline_organized = t.inline_organized;
+                inline_no_rewrite = t.inline_no_rewrite;
             }
             Err(e) => error = Some(e.msg),
         }
@@ -1033,35 +1230,44 @@ impl StreamSession {
             && self.opts.organize
             && !raw.trim().is_empty()
         {
-            let c2 = Arc::clone(&self.client);
-            let raw_clone = raw.clone();
-            let space_cn_en_nb = self.opts.space_cn_en_nb;
-            let space_newline = self.opts.space_newline;
-            let did = creds.device_id.clone();
-            let org_handle = tokio::task::spawn_blocking(move || {
-                c2.organize(&raw_clone, space_cn_en_nb, space_newline, Some(did.as_str()))
-            });
-            tokio::select! {
-                biased;
-                _ = self.shared.cancel_notify.notified() => {
-                    error = Some("已取消".into());
+            if let Some(t) = inline_organized.filter(|s| !s.trim().is_empty()) {
+                if t != raw {
+                    polished = true;
                 }
-                org_res = org_handle => {
-                    match org_res {
-                        Ok(Ok(t)) if !t.trim().is_empty() => {
-                            if t != raw {
-                                polished = true;
+                final_text = t;
+            } else if inline_no_rewrite {
+                final_text = raw.clone();
+            } else {
+                let c2 = Arc::clone(&self.client);
+                let raw_clone = raw.clone();
+                let space_cn_en_nb = self.opts.space_cn_en_nb;
+                let space_newline = self.opts.space_newline;
+                let did = creds.device_id.clone();
+                let org_handle = tokio::task::spawn_blocking(move || {
+                    c2.organize(&raw_clone, space_cn_en_nb, space_newline, Some(did.as_str()))
+                });
+                tokio::select! {
+                    biased;
+                    _ = self.shared.cancel_notify.notified() => {
+                        error = Some("已取消".into());
+                    }
+                    org_res = org_handle => {
+                        match org_res {
+                            Ok(Ok(t)) if !t.trim().is_empty() => {
+                                if t != raw {
+                                    polished = true;
+                                }
+                                final_text = t;
                             }
-                            final_text = t;
-                        }
-                        Ok(Ok(_)) => final_text = raw.clone(),
-                        Ok(Err(e)) => {
-                            organize_error = Some(e);
-                            final_text = raw.clone();
-                        }
-                        Err(e) => {
-                            organize_error = Some(format!("二次纠错任务异常：{e}"));
-                            final_text = raw.clone();
+                            Ok(Ok(_)) => final_text = raw.clone(),
+                            Ok(Err(e)) => {
+                                organize_error = Some(e);
+                                final_text = raw.clone();
+                            }
+                            Err(e) => {
+                                organize_error = Some(format!("二次纠错任务异常：{e}"));
+                                final_text = raw.clone();
+                            }
                         }
                     }
                 }
@@ -1076,7 +1282,7 @@ impl StreamSession {
         });
     }
 
-    async fn transcribe_async(&self, creds: &Creds) -> Result<String, DErr> {
+    async fn transcribe_async(&self, creds: &Creds) -> Result<Transcribed, DErr> {
         let url = format!(
             "{WS_BASE}?aid={AID}&device_id={}",
             pct(&creds.device_id)
@@ -1089,6 +1295,7 @@ impl StreamSession {
             let h = req.headers_mut();
             h.insert("User-Agent", HeaderValue::from_static(USER_AGENT));
             h.insert("proto-version", HeaderValue::from_static("v2"));
+            h.insert("sdk-version", HeaderValue::from_static("2"));
             h.insert("x-custom-keepalive", HeaderValue::from_static("true"));
         }
         let (mut ws, _resp) = tokio::time::timeout(self.opts.connect_timeout, connect_async(req))
@@ -1097,7 +1304,7 @@ impl StreamSession {
             .map_err(|e| DErr::new(format!("豆包语音连接失败：{e}"), true))?;
         let deadline = Instant::now() + self.opts.timeout;
         let rid = new_uuid();
-        let token = creds.token.as_str();
+        let token = ASR_APP_KEY;
 
         let start_task = encode_request(token, "StartTask", None, None, &rid, None);
         ws.send(Message::Binary(start_task.into()))
@@ -1115,19 +1322,40 @@ impl StreamSession {
         )
         .await?;
 
+        let remove_space = !self.opts.space_cn_en_nb;
+        let mut extra = serde_json::Map::new();
+        extra.insert("app_name".into(), json!(self.opts.app_name));
+        extra.insert("cell_compress_rate".into(), json!(8));
+        extra.insert("did".into(), json!(creds.device_id));
+        extra.insert("enable_asr_twopass".into(), json!(true));
+        extra.insert("enable_asr_threepass".into(), json!(true));
+        extra.insert("use_twopass_retry".into(), json!(true));
+        extra.insert("enable_text_filter".into(), json!(false));
+        extra.insert("enable_print_chinese".into(), json!(false));
+        extra.insert("end_smooth_window_ms".into(), json!(END_SMOOTH_WINDOW_MS));
+        extra.insert("show_punc_type".into(), json!(SHOW_PUNC_TYPE_ALL));
+        extra.insert("remove_space_between_han_num".into(), json!(remove_space));
+        extra.insert("remove_space_between_han_eng".into(), json!(remove_space));
+        extra.insert("ddc_mode".into(), json!(DDC_MODE_LIGHT));
+        extra.insert("s2a_send_enable".into(), json!(false));
+        extra.insert("input_mode".into(), json!("tool"));
+        if !creds.asr_params.is_empty() {
+            extra.insert("asr_params".into(), json!(creds.asr_params));
+        }
+        if self.opts.organize {
+            extra.insert("deep_text_format".into(), json!(true));
+            extra.insert("deep_text_format_v2".into(), json!(true));
+            extra.insert("deep_text_param".into(), json!(build_deep_text_param(creds)));
+            extra.insert(
+                "format_space_at_newline".into(),
+                json!(self.opts.space_newline),
+            );
+        }
         let session = serde_json::json!({
             "audio_info": {"channel": 1, "format": "pcm", "sample_rate": 16000},
             "enable_punctuation": true,
             "enable_speech_rejection": false,
-            "extra": {
-                "app_name": self.opts.app_name,
-                "cell_compress_rate": 8,
-                "did": creds.device_id,
-                "enable_asr_twopass": true,
-                "enable_asr_threepass": true,
-                "use_twopass_retry": true,
-                "input_mode": "tool"
-            }
+            "extra": Value::Object(extra),
         });
         let start_session = encode_request(
             token,
@@ -1297,10 +1525,17 @@ impl StreamSession {
                         } else {
                             FRAME_STATE_MIDDLE
                         };
-                        let payload = format!(
-                            r#"{{"extra":{{}},"timestamp_ms":{}}}"#,
-                            base_ts + frames as i64 * FRAME_MS
-                        );
+                        let payload = if is_last {
+                            format!(
+                                r#"{{"extra":{{"force_asr_twopass":true,"finish_audio":true}},"timestamp_ms":{}}}"#,
+                                base_ts + frames as i64 * FRAME_MS
+                            )
+                        } else {
+                            format!(
+                                r#"{{"extra":{{}},"timestamp_ms":{}}}"#,
+                                base_ts + frames as i64 * FRAME_MS
+                            )
+                        };
                         let msg = encode_request(
                             token,
                             "TaskRequest",
@@ -1349,7 +1584,7 @@ impl StreamSession {
                 if frames > 0 && !sent_last {
                     let audio = vec![0u8; FRAME_BYTES];
                     let payload = format!(
-                        r#"{{"extra":{{}},"timestamp_ms":{}}}"#,
+                        r#"{{"extra":{{"force_asr_twopass":true,"finish_audio":true}},"timestamp_ms":{}}}"#,
                         base_ts + frames as i64 * FRAME_MS
                     );
                     let msg = encode_request(
@@ -1401,8 +1636,7 @@ impl StreamSession {
             }
         }
         let _ = ws.close(None).await;
-        let text = st.text();
-        Ok(text)
+        Ok(st.into_transcribed())
     }
 }
 
@@ -1606,5 +1840,51 @@ mod tests {
             st.absorb(&mk_resp("摇", true, false)),
             Some(("往左翻转右翻转，对应的是。摇".into(), false))
         );
+    }
+
+    #[test]
+    fn parse_result_json_does_not_double_ornq_two_item_results() {
+        let interim = r#"{"results":[{"text":"牙牙。","is_interim":true},{"text":"牙牙","is_interim":true,"stream_asr_finish":false}]}"#;
+        let p = parse_result_json(interim).unwrap();
+        assert_eq!(p.text, "牙牙。");
+        assert!(!p.is_final);
+
+        let final_pkt = r#"{"results":[{"text":"雅雅宝贝快坐好。","is_interim":false,"is_vad_finished":true},{"text":"雅雅宝贝快坐好，我们讲故事。","is_interim":false,"extra":{"nonstream_result":true}}]}"#;
+        let p2 = parse_result_json(final_pkt).unwrap();
+        assert_eq!(p2.text, "雅雅宝贝快坐好，我们讲故事。");
+        assert!(p2.is_final);
+    }
+
+    #[test]
+    fn recv_state_captures_inline_deep_text_format() {
+        let mut st = RecvState::new();
+        let final_resp = AsrResp {
+            message_type: "TaskResponse".into(),
+            status_code: 0,
+            status_message: String::new(),
+            result_json: serde_json::json!({
+                "results": [
+                    {
+                        "text": "嗯那个明天八点开会",
+                        "is_interim": false,
+                        "is_vad_finished": true,
+                        "extra": {
+                            "deep_text_format_event": "scene.completed",
+                            "deep_text_format_data": "{\"content\":\"明天八点开会。\"}"
+                        }
+                    },
+                    {
+                        "text": "嗯那个明天八点开会",
+                        "is_interim": false,
+                        "extra": {"nonstream_result": true}
+                    }
+                ]
+            })
+            .to_string(),
+        };
+        st.absorb(&final_resp);
+        let tr = st.into_transcribed();
+        assert_eq!(tr.raw, "嗯那个明天八点开会");
+        assert_eq!(tr.inline_organized.as_deref(), Some("明天八点开会。"));
     }
 }

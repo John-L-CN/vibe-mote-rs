@@ -165,12 +165,14 @@ pub struct Agc {
 impl Agc {
     /// 遥控器麦克风原始电平偏小，初始增益从 3.5 起步，避免开头前几百毫秒声音过小被 VAD 丢弃。
     const INIT_GAIN: f32 = 3.5;
+    /// 低于该峰值视为静音/环境底噪（约 -36 dBFS），不再继续拉高增益，避免静音期间把底噪泵浦到上限。
+    const NOISE_FLOOR: f32 = 0.015;
 
     pub fn new() -> Self {
         Self {
             target: 0.35,
             lo: 1.0,
-            hi: 12.0,
+            hi: 8.0,
             decay: 0.992,
             peak: 0.0,
             gain: Self::INIT_GAIN,
@@ -189,11 +191,14 @@ impl Agc {
             }
         }
         self.peak = peak.max(self.peak * self.decay);
-        if self.peak > 1e-4 {
+        if self.peak >= Self::NOISE_FLOOR {
             let want = (self.target / self.peak).clamp(self.lo, self.hi);
             // 大声快压（attack）、小声缓升（release），避免硬跳或冷启动锁死在 1.0
             let alpha = if want < self.gain { 0.25 } else { 0.06 };
             self.gain += (want - self.gain) * alpha;
+        } else {
+            // 静音/环境底噪期间缓慢回归默认增益，避免把底噪放大到上限污染 VAD 与首音节削波
+            self.gain += (Self::INIT_GAIN - self.gain) * 0.01;
         }
         let g = self.gain;
         for v in x.iter_mut() {
@@ -330,5 +335,16 @@ mod tests {
         let tail = p.flush_partial().unwrap();
         assert_eq!(tail.len(), 640);
         assert!(p.flush_partial().is_none());
+    }
+
+    #[test]
+    fn agc_does_not_pump_low_background_noise() {
+        let mut agc = Agc::new();
+        for _ in 0..100 {
+            let mut noise = [0.005f32; 256];
+            agc.process(&mut noise);
+        }
+        // 低底噪下增益应维持在默认 INIT_GAIN 附近，不会被拉高到上限
+        assert!((agc.gain - Agc::INIT_GAIN).abs() < 0.2, "gain={}", agc.gain);
     }
 }
