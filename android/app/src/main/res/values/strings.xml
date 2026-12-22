@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">VibeMote</string>
+    <string name="subtitle_placeholder">按住说话，或点按开始</string>
+    <string name="subtitle_label">实时字幕</string>
+    <string name="subtitle_hint">连接电脑后即可开始语音输入</string>
+</resources>

@@ -1,0 +1,10 @@
+[package]
+name = "vibemote-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "VibeMote 双端（PC + Android）100% 共享的纯 Rust 核心：协议、12 套 Agent 预设、HID 编码与 PCM16 分帧"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

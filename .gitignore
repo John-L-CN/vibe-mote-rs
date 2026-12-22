@@ -1,7 +1,22 @@
+# Rust 构建产物
 /target/
-/config.json
+
+# 本地凭据 / 运行时配置 / 日志
 /doubao_creds.json
+/config.json
+/presets.json
+/client.log
 /*.log
 /*.tmp
-/_*
-/GEMINI_TASK.md
+
+# Android / Gradle 产物
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/app/src/main/jniLibs/
+
+# IDE / 系统杂项
+*.iml
+.idea/
+.DS_Store

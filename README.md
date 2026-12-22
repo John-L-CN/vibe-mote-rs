@@ -1,91 +1,178 @@
-# VibeMote RS
+# VibeMote RS v0.3.0
 
-把 **Google TV / Chromecast 蓝牙遥控器**变成 Windows 上的「按住说话 → 豆包输入法 ASR → 流式上屏 → 松手润色」语音输入设备。
+把 **Google TV / Chromecast 蓝牙遥控器** 和 **旧 Android 手机（5.0+）** 变成 Windows 上的 Vibe Coding 语音/快捷控制台。
 
-这是 [Tilkmilk/vibe-mote](https://github.com/Tilkmilk/vibe-mote) 的 **Rust 重写版**：不依赖 Python / 虚拟声卡 / 输入法注入，单进程常驻，内存占用只有十几 MB 量级。
+- **Google TV 遥控器形态**：按住实体遥控器语音键说话 → 豆包输入法 ASR 流式识别 → 实时上屏 → 松手二次纠错润色；USBPcap 原生接管 14 个普通按键。
+- **Android 手机遥控器形态**：Cargo Workspace 双端共享 Rust 核心，WiFi 局域网（满血）/ USB `adb reverse` 有线兜底（Android 5.0+）/ 蓝牙 HID 免上位机（Android 9+），内置 12 套 AI Agent 预设模板 + PC 前景窗口自动跟随 + Apple HIG 极简双主题界面。
 
-> 语音识别直接对接 **豆包输入法 ASR**（不是 TTS）：匿名设备注册 → 取 `app_key` → WebSocket 流式识别（16 kHz PCM 直传）→ 松手后走豆包「智能文字整理 / 智能纠错」接口得到最终文本。
+> 本项目是 [Tilkmilk/vibe-mote](https://github.com/Tilkmilk/vibe-mote)（MIT License）的 Rust 重写与双端架构升级版：
+> 不依赖 Python / 虚拟声卡 / 输入法按键注入，PC 端单进程常驻、内存占用十几 MB 量级，Android 端原生核心库单 ABI 不足 1 MB。
 
-## 使用体验
+> 豆包输入法 ASR / 二次纠错（`text_organization`）协议流程为本项目作者自研实现：
+> 匿名设备注册 → 取 `app_key` → 16 kHz PCM WebSocket 流式识别 → 松手后智能文字整理。
 
-1. 按住遥控器 **语音键**：屏幕**底部居中**浮出输入法风格的 **麦克风胶囊标志**（固定在任务栏上方，不跟随鼠标或输入光标；蓝色边框 + 麦克风图标 + 随音量跳动的波形）。
-2. 边说话边识别：豆包 ASR 的中间结果实时打进当前焦点输入框；后续结果变化时只做**最小 diff 替换**（删除变化的后缀 + 补打新增文字），避免整段重打。
-3. 松开语音键：标志切换为**橙色**（校验 / 润色中）→ 发送 `FinishSession` 拿到最终识别文本 → 调豆包「二次纠错（智能文字整理）」→ 把输入框里的中间文本替换成最终版 → 标志消失。
-4. 失败时：标志变红约 1.5 秒并写日志；识别/纠错失败不会清掉已经打进去的中间文本。
-5. **卡住兜底**：再次按下语音键会取消上一段并重新开始；聆听超过 120 秒、润色超过 25 秒自动结束；托盘菜单与网页控制台都有「强制结束当前语音」。
-6. **网页控制台**：启动后自动打开（`--silent` 可关闭自动打开），或在托盘右键「打开控制台」；风格沿用原 Python 版控制台（浅/深色主题、状态 / 语音 / 设置 / 日志四个页面）。
+---
 
-## 功能
+## 双形态与连接方式对比
 
-- **BLE ATVV 语音直连**：用 WinRT 按蓝牙地址直连 `BluetoothLEDevice`（不依赖广播，系统 HID 占着连接时也能连）；订阅 `AB5E0001-5A21-4F05-BC7D-AF01F617B664` 的音频 / 状态特征，事件驱动断线检测，无需管理员、无需 Frida、无需虚拟声卡。
-- **USBPcap 原生普通按键接管**：通过官方签名的 USBPcap 旁路读取蓝牙适配器 USB ACL 包，原生接管 Chromecast Remote 的 14 个普通按键（方向键 / OK / 返回 / 主页 / 音量 / 静音 / YouTube / Netflix / 电源 / 输入源），支持网页交互式遥控器图解、3 套预设方案、长按连续滚屏（`SCROLL_UP`/`SCROLL_DOWN`）、文本快捷输入（`TEXT:...`）、按需热启停及可配置 `att_hid_handle`，并具备严格 USB IN / HCI ACL / L2CAP 校验与多 BLE 设备 ACL Handle 隔离防误触发。
-- **豆包 ASR 流式识别**：`wss://frontier-audio-ime-ws.doubao.com/ocean/api/v1/ws`，Protobuf 二进制帧，`format: "pcm"` 直接上传 16 kHz / 单声道 / i16 PCM（20 ms 一帧）；匿名设备注册，不需要账号登录。
-- **二次纠错（润色）**：`POST https://ime.doubao.com/api/v2/ai/text_organization`（`scene=6`）：去口头语、补标点、整理成文；`no_rewrite=true` 或空内容时沿用原文；失败时沿用 ASR 原文并在日志里提示。
-- **非阻塞流式上屏**：独立串行打字线程（`TyperWorker`）+ `SendInput` + `KEYEVENTF_UNICODE`，中文直接上屏；按 grapheme cluster 对齐公共前缀并计算 Backspace 退格数，不阻塞主事件循环。
-- **悬浮麦克风标志**：纯 Win32 像素级透明分层窗口（`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE`），不抢焦点、可点击穿透；**固定在主屏工作区底部居中**；隐藏及错误静止帧均停止定时器，零空刷。
-- **网页控制台**：`http://127.0.0.1:18787`（端口被占用时自动顺延到 18788…18802），只监听本机回环；基于共享 Tokio 运行时异步监听，支持 `log_seq` 增量日志轮询与配置保存真实回执；页面内嵌在 exe 里，提供状态 / 语音设置 / 按键映射（交互式遥控器图解 + 3 套预设）/ 遥控器地址与 ATT Handle / 悬浮标志开关 / 日志实时查看 / 强制结束当前聆听。请求做 Host 与 Origin 校验，拒绝非本机来源。
-- **系统托盘**：右键菜单可打开控制台、强制结束当前语音、开关二次纠错、打开日志、打开配置文件、退出；托盘图标为软件自绘，颜色随状态变化（未连接 / 就绪 / 聆听 / 润色 / 出错）。
-- **极低常驻占用**：无 GUI 框架；统一事件循环空闲时完全阻塞（0% 待机 CPU）；共享轻量 Tokio 运行时；release 版使用 GUI 子系统（无黑框），日志写 `client.log`。
+| 连接方式 | 支持系统 | 走线 / 端口 | 能力 | 说明 |
+|---|---|---|---|---|
+| **WiFi 上位机（推荐 · 满血）** | Android 5.0+（API 21+） | 局域网 `ws://<PC-IP>:18788`；UDP 发现 `18789` | 豆包流式 ASR + 二次润色、实时字幕、12 套模板双向同步、PC 前景窗口自动跟随、动作卡轻编辑 | 手机与 PC 同一局域网；PC 控制台显示局域网 IP 与 6 位配对码，首次配对后持久 Token 免配对码重连 |
+| **USB 有线兜底** | Android 5.0+ | `adb reverse tcp:18788 tcp:18788` → `ws://127.0.0.1:18788` | 与 WiFi 完全相同 | 无 WiFi / 公共网络 / 纯净局域网环境；App 内「USB 有线直连」一键连接 |
+| **蓝牙 HID 免上位机** | Android 9+（API 28+） | 标准 `BluetoothHidDevice` 复合键鼠（Report ID 1 键盘 + ID 2 滚轮） | 宏按键、快捷键、文本宏（ASCII）、滚轮；语音键发送系统听写快捷键 `Win+H` | 不需要 PC 端 VibeMote；中文豆包流式语音需切回 WiFi / USB；Android 5.0–8.1 在蓝牙页会有清晰提示并引导切回 WiFi / USB |
 
-## 构建
+> 局域网 / USB 均走明文 `ws://`，Android Rust 核心库不编入 TLS，保证 `.so` 极小且低功耗；蓝牙 HID 字节编码逻辑全部位于双端共享的 `vibemote-core::hid`，在桌面端完成单元测试。
 
-环境：Windows 10/11 x64、Rust stable（≥ 1.85；开发时用 1.100.1）。
+---
+
+## Cargo Workspace 双端架构
+
+```text
+vibe-mote-rs/
+├── Cargo.toml                         # Cargo Workspace（version 0.3.0, edition 2021, MIT）
+├── README.md
+├── scripts/
+│   ├── build-android-rust.ps1         # Windows 一键交叉编译 Android .so（cargo-ndk, API 21）
+│   └── build-android-rust.sh          # Linux / macOS 一键交叉编译 Android .so
+├── crates/
+│   ├── vibemote-core/                 # 双端 100% 共享 · 纯 Rust 无平台/异步依赖
+│   │   └── src/
+│   │       ├── protocol.rs            # ClientMsg / ServerMsg / DiscoverReply（version = 1）
+│   │       ├── presets.rs             # 12 套 Agent 预设、4 个固定动作、宏 Schema、窗口匹配
+│   │       ├── hid.rs                 # 标准 USB HID 复合描述符与快捷组合键 / ASCII / 滚轮编码
+│   │       └── pcm.rs                 # 16 kHz PCM16 分帧（640B = 20ms）、软限幅、RMS 电平
+│   ├── vibemote-pc/                   # Windows 上位机（二进制名仍为 vibe-mote-rs）
+│   │   ├── src/
+│   │   │   ├── main.rs                # DaemonState 统一调度（on_voice_* / on_macro / on_scroll）
+│   │   │   ├── server.rs              # 0.0.0.0:18788 WS 服务 + PIN/Token + UDP 18789 发现
+│   │   │   ├── window_watch.rs        # Win32 前景窗口进程名/标题识别 → 自动推荐模板
+│   │   │   ├── audio.rs               # 保留 Chromecast ADPCM 链路 + 复用 vibemote-core::pcm
+│   │   │   ├── keys.rs                # OEM 键位 + 精细滚轮 + 复合宏执行引擎
+│   │   │   ├── config.rs              # 手机服务端配置（向后兼容旧 config.json）+ presets.json
+│   │   │   ├── console.rs             # 本地网页控制台（127.0.0.1:18787）+ 手机/模板 API
+│   │   │   ├── doubao.rs              # 豆包 ASR / 二次纠错
+│   │   │   ├── input.rs               # TyperWorker 与 Grapheme diff 上屏
+│   │   │   ├── logging.rs / overlay.rs / remote.rs
+│   │   └── web/index.html             # 本地网页控制台（含「手机遥控」页）
+│   └── vibemote-android/              # Android 原生核心库 cdylib + rlib
+│       └── src/
+│           ├── discovery.rs           # UDP 18789 局域网主机自动发现
+│           ├── net.rs                 # 同步轻量 WS 客户端、指数退避重连、10s Ping/Pong RTT、PCM 分帧
+│           └── jni_bridge.rs          # 薄 JNI 桥（全方法 catch_unwind + 零 unwrap）
+└── android/                           # 薄 Kotlin UI & 系统 API 外壳（minSdk = 21, targetSdk = 34）
+    └── app/src/main/
+        ├── AndroidManifest.xml
+        ├── res/                       # Deep Space / Ceramic Light 双主题、VectorDrawable、Ripple、竖/横屏布局
+        └── java/com/vibemote/
+            ├── bridge/RustCore.kt     # JNI 声明与主线程回调分发
+            ├── ui/                    # MainActivity、灵动胶囊、字幕卡、Bento Deck、惯性滚轮条、语音主场、防烧屏暗屏、各 Bottom Sheet
+            ├── audio/MicStreamer.kt   # AudioRecord 16kHz PCM16 → RustCore
+            ├── transport/             # RemoteTransport / WifiUsbTransport / BtHidTransport / ConnectionPrefs
+            └── service/ConnectionService.kt  # 前台保活 + 网络恢复即时重连
+```
+
+---
+
+## 12 套内置 AI Agent 预设模板
+
+每套模板含 **上区 6 个动态上下文动作卡** + **下区 4 个固定肌肉记忆锚点**（发送 `Enter` / 停止 `Esc` / 撤销 `Ctrl+Z` / 切窗 `Alt+Tab`）。
+
+| # | 模板 | 适用场景 | 动态动作（标签 / 快捷键） |
+|---|---|---|---|
+| 1 | `cursor` · Cursor | AI 代码编辑器 | Composer `Ctrl+I`、Chat `Ctrl+L`、行内编辑 `Ctrl+K`、全部接受 `Ctrl+Enter`、拒绝 `Ctrl+Backspace`、切终端 `` Ctrl+` `` |
+| 2 | `claude_code` · Claude Code | 终端 AI 结对编程 | 切模式 `Shift+Tab`、`/compact`+Enter、`/clear`+Enter、`/cost`+Enter、中断 `Ctrl+C`、`继续`+Enter |
+| 3 | `chatgpt` · ChatGPT | 对话与写作 | 新对话 `Ctrl+Shift+O`、复制回复 `Ctrl+Shift+C`、侧边栏 `Ctrl+Shift+S`、换行 `Shift+Enter`、`继续`+Enter、刷新 `Ctrl+R` |
+| 4 | `gemini` · Gemini | Gemini Web / CLI | 上标签 `Ctrl+PageUp`、下标签 `Ctrl+PageDown`、`/clear`+Enter、`/compress`+Enter、`继续，给出完整实现`+Enter、新对话 `Ctrl+L` |
+| 5 | `antigravity` · Antigravity | Google Antigravity | 对话 `Ctrl+L`、编辑 `Ctrl+I`、接受变更 `Ctrl+Enter`、命令面板 `Ctrl+Shift+P`、切终端 `` Ctrl+` ``、`继续`+Enter |
+| 6 | `deepseek_harness` · DeepSeekRuntime | DeepSeekRuntime / DSH | `/compact`+Enter、`/clear`+Enter、中断 `Ctrl+C`、上标签 `Ctrl+PageUp`、下标签 `Ctrl+PageDown`、`继续`+Enter |
+| 7 | `qoder` · Qoder | AI 编程 IDE | AI Chat `Ctrl+L`、Agent `Ctrl+I`、行内生成 `Ctrl+K`、全部接受 `Ctrl+Enter`、侧边栏 `Ctrl+B`、切终端 `` Ctrl+` `` |
+| 8 | `zcode` · ZCode | ZCode AI 编辑器 | AI 面板 `Ctrl+L`、行内编辑 `Ctrl+K`、确认变更 `Ctrl+Enter`、切终端 `` Ctrl+` ``、上一项 `Ctrl+[`、下一项 `Ctrl+]` |
+| 9 | `kimicode` · KimiCode | Kimi 编程助手 | 切模式 `Shift+Tab`、`/compact`+Enter、`/clear`+Enter、`/reset`+Enter、中断 `Ctrl+C`、上条历史 `Up` |
+| 10 | `workbuddy` · WorkBuddy | 桌面 AI 工作助手 | 新建任务 `Ctrl+N`、复制 `Ctrl+C`、粘贴 `Ctrl+V`、`总结成精简要点`+Enter、`继续`+Enter、刷新 `Ctrl+R` |
+| 11 | `trae` · Trae | Trae IDE | Builder/Chat `Ctrl+U`、内联编辑 `Ctrl+I`、接受变更 `Ctrl+Enter`、侧边栏 `Ctrl+B`、切终端 `` Ctrl+` ``、补全 `Tab` |
+| 12 | `desktop` · 通用桌面 | 浏览器 / 桌面窗口 | 新标签 `Ctrl+T`、关标签 `Ctrl+W`、上标签 `Ctrl+PageUp`、下标签 `Ctrl+PageDown`、全屏 `F11`、显桌面 `Win+D` |
+
+- **PC 前景窗口自动跟随**：手机已连接且 `auto_follow_preset == true` 且手机未手动锁定模板时，PC 每 800 ms 用 Win32 读取前景窗口进程名 / 标题并按 `match_preset`（先精确进程名，再标题关键词，大小写不敏感）推荐并推送 `PresetChanged`；未激活时线程阻塞零轮询、零 CPU 开销。
+- **外置 `presets.json`**：程序目录 `presets.json` 同 id 条目覆盖内置模板、新 id 追加自定义模板；控制台可一键重置。
+- **手机端轻编辑**：长按上区动态卡片可修改显示名称、快捷键、文本宏；WiFi / USB 模式经 `ClientMsg::UpdateAction` 同步写回 PC 端 `presets.json`，蓝牙模式持久化到本机 `SharedPreferences`。
+
+---
+
+## 手机端界面与能力（Android 5.0+）
+
+- **Apple HIG 极简双主题**：默认 **Deep Space OLED 深空黑**（`#000000` / `#141416` / `#1C1C1E` + `1dp` 微高光描边 + Apple Blue `#0A84FF` / 聆听 `#30D158` / 润色 `#FF9F0A` / 错误 `#FF453A`）与 **Ceramic Light 陶瓷白**；无 Compose / Flutter / 实时 GPU 模糊，老机型可保持 60 fps。
+- **四区主界面**（竖屏单手 + 横屏支架两套布局）：
+  1. **顶部灵动状态胶囊**：连接状态呼吸点 + 模式标签（WiFi / USB / 蓝牙 HID）+ 实时 RTT 毫秒 + 当前 Agent 模板胶囊（点按弹出 12 套模板选择 Sheet，含自动跟随开关）+ 设置。
+  2. **实时字幕视窗**：聆听时流式渲染 PC 回传的 `partial` 字幕；润色态琥珀色；完成后保留最近一句可轻点复制。
+  3. **Bento 操控矩阵**：上区 `2×3`（竖屏）/ `3×2`（横屏）动态动作卡（图标 + 标签 + 快捷键，Ripple + 弹簧缩放 0.96f 80ms / 过冲回弹 140ms + 触觉反馈）；下区 4 个固定肌肉记忆键；右侧自定义 `ScrollStripView` 惯性滚轮条（按位移触发滚轮、刻度震动、松手弹簧归位）。
+  4. **底部悬浮语音主场 `VoiceDeckView`**：Canvas 60 fps 对称声波柱（Rust 返回 RMS 电平驱动）；三种交互方式可切换：**按住说话**（大容差 + 上滑取消 + 左滑锁定免提）、**轻点开始 / 再点结束**、**音量键 PTT**（按住 `音量-` 说话、短按 `音量+` 发送 `Enter`）。
+- **配对 Sheet**：
+  - WiFi / USB：UDP 自动发现局域网电脑、手动 `IP:端口` + 6 位配对码、USB 有线直连 `127.0.0.1:18788`（附 `adb reverse` 命令）。
+  - 蓝牙免上位机：API 28+ 展示系统已配对电脑列表并一键连接；API 21–27 清晰提示系统限制并一键切回 WiFi / USB。
+- **旧手机桌面控制台专项**：
+  - **保持屏幕常亮**（默认开启）与 **60 秒无操作防烧屏暗屏**：亮度压至 3%，纯黑底微光时钟 + 连接状态，每分钟缓慢位移数像素；轻触屏幕或按音量键毫秒级瞬醒并直接响应 PTT。
+  - **前台保活服务 `ConnectionService`**：WiFi / USB 连接活跃期间低优先级静默通知（带「断开」按钮）；监听网络恢复事件（`onLost → onAvailable`）自动通知 `RustCore` 即时重连。
+  - **卡片轻编辑**：见上文「手机端轻编辑」。
+
+---
+
+## 构建与运行
+
+### PC 上位机（Windows 10/11 x64）
+
+环境：Windows 10/11 x64、Rust stable（≥ 1.85；开发使用 1.100.1）。
 
 ```powershell
-cargo build --release
+# 在仓库根目录（Cargo Workspace）
+cargo test -p vibemote-core -p vibemote-pc
+cargo build --release -p vibemote-pc
 # 产物：target\release\vibe-mote-rs.exe
 ```
 
-精简优化已写在 `Cargo.toml`：`opt-level = "z"`、LTO、`panic = "abort"`、`strip = true`。
+把 `vibe-mote-rs.exe` 放到任意目录，同目录可放 `config.json`（首次运行自动生成 6 位 `mobile_pin` 并写回）；默认监听：
 
-## 运行
+- 本地网页控制台：`http://127.0.0.1:18787`（只绑定回环；新增「手机遥控」页）
+- 手机 WebSocket 服务端：`0.0.0.0:18788`（被占用自动顺延；`mobile_enabled = false` 可关闭）
+- UDP 自动发现：`0.0.0.0:18789`（应答 `DiscoverReply`，绝不暴露 PIN / Token）
 
-把 release 的 exe 放到任意目录（例如 `E:\software\vibe-mote-rs\`），同目录放 `config.json`：
+`vibe-mote-rs.exe --silent` 启动时不自动打开浏览器；托盘右键可打开控制台、强制结束语音、开关二次纠错等。
 
-```json
-{
-  "remote_addr": "47:54:51:4C:AE:A3",
-  "streaming": true,
-  "organize": true,
-  "space_cn_en_nb": false,
-  "space_newline": false,
-  "app_name": "com.android.chrome",
-  "gain": 4.0,
-  "agc": true,
-  "overlay": true,
-  "keys_enabled": true,
-  "att_hid_handle": "0x0029"
-}
+#### 手机遥控服务端安全设计
+
+- 新连接必须在 **5 秒内** 发送首条 `ClientMsg::Hello`；校验 `token` 命中 `mobile_tokens` 或 `pin == mobile_pin`。
+- 首次通过 6 位配对码认证时生成 UUID Token 并持久化到 `config.json`（最多 16 个已授权设备）；之后重连直接携带 Token 免配对码。
+- 控制台可「刷新配对码」（旧 Token 保留）或「清空已授权设备」（清空 Token 并断开当前手机）。
+- 手机 Binary 音频帧进入有界队列（32 帧），弱网突发积压时优先丢弃过期旧帧，保证实时低延迟。
+- 新合法连接会平滑替换旧僵死连接；`Ping`/`Pong` 心跳计算实时 RTT。
+
+### Android App（Android 5.0+，minSdk 21 / targetSdk 34）
+
+环境要求：
+- Android SDK（compileSdk 34）、Android NDK（开发用 28.2）、JDK 17+（开发使用 Android Studio JBR 21）
+- Rust 目标：`rustup target add aarch64-linux-android armv7-linux-androideabi`
+- `cargo-ndk`：`cargo install cargo-ndk`（4.x 使用 `-P 21` 指定 API 级别）
+
+```powershell
+# 1) 交叉编译 Android 原生核心 .so（arm64-v8a + armeabi-v7a）
+powershell -ExecutionPolicy Bypass -File scripts\build-android-rust.ps1
+# Linux / macOS：
+#   bash scripts/build-android-rust.sh
+
+# 2) 构建 Debug APK 并运行 Lint
+cd android
+./gradlew assembleDebug lintDebug
+# 产物：android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-双击 exe（或登入时启动的快捷方式 / 计划任务）即可：
+USB 有线兜底（手机开启 USB 调试并连接电脑）：
 
-- 首次启动会自动匿名注册豆包设备并取 token，缓存到同目录的 `doubao_creds.json`（**不要提交到仓库**）。
-- 托盘出现图标；遥控器连接成功后日志出现 `遥控器已连接：ATVV 语音服务就绪`。
-- 默认会打开网页控制台 `http://127.0.0.1:18787`；不想每次弹出浏览器就加参数 `vibe-mote-rs.exe --silent`（控制台仍在后台运行，可从托盘打开）。
-- 把光标放进任意输入框，**按住遥控器语音键**说话，松开即得最终文本。
+```powershell
+adb reverse tcp:18788 tcp:18788
+```
 
-> 以管理员身份运行的窗口（例如管理员终端）只接受同等完整性级别的输入；需要往这类窗口输入时，请让 VibeMote 也以管理员身份运行。普通应用不需要管理员。
+然后在 App 顶部状态 → 连接 Sheet → 点「USB 有线直连（127.0.0.1:18788）」。WiFi 模式下在连接 Sheet 点「扫描局域网电脑」自动发现 PC，或手动填写 `PC-IP:18788` 与 PC「手机遥控」页显示的 6 位配对码。
 
-### 配置项
-
-| 字段 | 默认 | 说明 |
-|---|---|---|
-| `remote_addr` | `""` | 遥控器蓝牙地址，形如 `AA:BB:CC:DD:EE:FF`（冒号/连字符可省略）；**支持保存后自动热重连，无需重启** |
-| `streaming` | `true` | `true`：中间结果实时打进输入框；`false`：松手后一次性打最终文本 |
-| `organize` | `true` | 松手后调用豆包「二次纠错 / 智能文字整理」；可在托盘菜单临时开关（会写回配置） |
-| `space_cn_en_nb` | `false` | 传给 text_organization 的 `space_at_cn_en_nb`（中英数字间补空格） |
-| `space_newline` | `false` | 传给 text_organization 的 `space_at_newline`（换行处补空格） |
-| `app_name` | `com.android.chrome` | ASR 会话 `extra.app_name`（逆向协议里的场景字段） |
-| `gain` / `agc` | `4.0` / `true` | 遥控器麦克风增益 / AGC（开启 AGC 时由 AGC 自动接管增益） |
-| `overlay` | `true` | 是否显示悬浮麦克风标志 |
-| `keys_enabled` | `true` | 是否启用 USBPcap 普通按键接管（关闭后自动停止 `USBPcapCMD.exe` 采集，支持热启停） |
-| `att_hid_handle` | `"0x0029"` | 普通按键通知的 BLE ATT Handle，兼容整数或十六进制字符串（如 `41` / `"0x0029"`），修改后热重启采集 |
-| `key_map` | 见默认映射 | 14 个遥控器按键 ID 到快捷键 / 滚屏（`SCROLL_UP`/`SCROLL_DOWN`）/ 文本（`TEXT:...`）动作的映射表 |
-
-配置可在网页控制台「语音 / 按键 / 设置」页直接修改并保存，**全部项均支持热生效**（包括 `remote_addr` 热重连、`keys_enabled` / `att_hid_handle` 热启停）；也可以记事本改 `config.json` 后重启。
-
-### 自检 / 调试命令（debug 构建带控制台输出）
+### 自检 / 调试命令（PC debug 构建带控制台输出）
 
 ```powershell
 vibe-mote-rs.exe register                     # 重新匿名注册并取 token，打印 device_id
@@ -93,53 +180,84 @@ vibe-mote-rs.exe organize "嗯那个就是明天早上八点开会议别忘了�
 vibe-mote-rs.exe --transcribe work\test.wav   # 16 kHz / 单声道 / PCM16 WAV，走流式识别
 vibe-mote-rs.exe --transcribe work\test.wav --organize
 vibe-mote-rs.exe --demo-overlay 5             # 预览悬浮麦克风标志（蓝 → 橙）
-vibe-mote-rs.exe --demo-type                  # 把光标放进记事本后运行，预览流式替换上屏
+vibe-mote-rs.exe --demo-type                  # 光标放进记事本后运行，预览流式替换上屏
 vibe-mote-rs.exe --version
 ```
 
-## 目录结构
+---
 
-```
-src/main.rs      入口 + 统一事件循环（BLE / USBPcap 按键 / ASR / 上屏 / 悬浮标志 / 看门狗 / 托盘 / 控制台）
-src/doubao.rs    豆包 ASR 协议：匿名注册、token、Protobuf、WebSocket 流式识别、收尾节流、二次纠错
-src/remote.rs    WinRT BLE：按地址直连遥控器，ATVV 服务订阅 + GET_CAPS + 事件驱动断线检测
-src/keys.rs      USBPcap 旁路抓包解析 Chromecast 14 键（严格 IN/ACL/L2CAP 校验 + ACL Handle 隔离）+ SendInput 动作合成
-src/audio.rs     128B IMA ADPCM → 16k PCM16；去直流 / 100Hz 高通 / AGC / 软限幅 / 电平
-src/input.rs     SendInput Unicode 打字 + Backspace + Grapheme Cluster diff + 独立串行打字线程 TyperWorker
-src/overlay.rs   像素级透明悬浮麦克风标志（屏幕底部居中 + 软件绘制 + UpdateLayeredWindow）+ 自绘状态托盘图标
-src/console.rs   异步本地网页控制台 HTTP 服务（127.0.0.1:18787，内嵌页面 + 增量日志 JSON API）
-src/config.rs    config.json 加载/保存/统一 sanitize 校验（兼容旧版 remote_addr / audio 及十六进制 att_hid_handle）
-src/logging.rs   client.log 日志 + 进程内带递增版本号的日志环形缓冲
-web/index.html   控制台页面（无外部依赖，含交互式遥控器图解与一键预设）
-```
+## 配置项（`config.json`）
 
-## 与旧 Python 版的区别
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `remote_addr` | `""` | Google TV 遥控器蓝牙地址（`AA:BB:CC:DD:EE:FF`），保存后热重连 |
+| `streaming` | `true` | 中间结果实时上屏；`false` 为松手后一次性上屏 |
+| `organize` | `true` | 松手后调用豆包「二次纠错 / 智能文字整理」 |
+| `space_cn_en_nb` / `space_newline` | `false` | 传给 `text_organization` 的空格选项 |
+| `app_name` | `com.android.chrome` | ASR 会话场景字段 |
+| `gain` / `agc` | `4.0` / `true` | 遥控器麦克风增益 / AGC |
+| `overlay` | `true` | 显示悬浮麦克风标志 |
+| `context_history` / `builtin_hotwords` / `hotwords` | `true` / `true` / `[]` | 上下文历史、内置热词、自定义热词 |
+| `keys_enabled` / `att_hid_handle` / `key_map` | `true` / `0x0029` / 默认映射 | USBPcap 普通按键接管 |
+| `mobile_enabled` | `true` | 启用手机 WebSocket 服务端 |
+| `mobile_port` | `18788` | 手机 WebSocket 端口（被占用自动顺延） |
+| `mobile_pin` | 自动生成 6 位数字 | 手机配对码，空时自动生成并保存 |
+| `mobile_tokens` | `[]` | 已配对设备持久 Token（上限 16） |
+| `auto_follow_preset` | `true` | PC 前景窗口自动跟随推荐模板 |
+| `active_preset` | `"cursor"` | 当前 Agent 预设 id |
 
-- ✅ 语音链路完全重写为 Rust：不再需要 VB-CABLE 虚拟声卡、不再模拟语音快捷键、不再依赖输入法按键注入。
-- ✅ 直接接豆包输入法 ASR + 豆包二次纠错，长按说话时带悬浮麦克风标志，独立线程流式上屏、松手替换为最终版。
-- ✅ 普通按键接管采用官方签名 **USBPcap** 旁路抓包方案（免 Frida 注入 `WUDFHost.exe`），支持 Chromecast Remote 14 键映射、3 套预设、长按连续滚屏与网页交互式遥控器图解。
+外置模板文件 `presets.json`（程序目录）可覆盖内置 12 套模板或追加自定义模板；控制台「恢复默认模板」会删除该文件恢复内置模板。
+
+---
+
+## WebSocket 协议速览（version = 1）
+
+- 帧格式：JSON 文本消息（均带扁平 `"type"` 字段，`#[serde(tag = "type", rename_all = "snake_case")]`），Binary 帧为手机 16 kHz 单声道 PCM16 字节流。
+- **手机 → PC**：`hello`、`ping`、`voice_start`、`voice_end`、`voice_cancel`、`action_trigger`、`macro`、`scroll`、`preset_select`、`preset_auto_follow`、`update_action`。
+- **PC → 手机**：`welcome`（含 `token`、`presets`、`fixed_actions`、`active_preset`、`auto_follow`）、`auth_error`、`pong`、`state`（`phase` / `partial` / `final_text` / `error` / `level`）、`preset_changed`、`presets_updated`。
+- **UDP 发现**：广播 `VIBEMOTE_DISCOVER_V1` 到 `255.255.255.255:18789`（并兼容 /24 子网广播），PC 单播回复 `DiscoverReply { protocol_version, server_version, host_name, ws_port, active_preset }`。
+
+---
+
+## 已有 PC 功能（保留零回归）
+
+- **BLE ATVV 语音直连**：WinRT 按蓝牙地址直连 `BluetoothLEDevice`，订阅 ATVV 音频 / 状态特征，事件驱动断线检测。
+- **USBPcap 普通按键接管**：官方签名 USBPcap 旁路读取蓝牙适配器 USB ACL 包，严格 IN / ACL / L2CAP / ATT 校验与多设备 ACL Handle 隔离；支持 14 键映射、3 套预设、长按连续滚屏、`TEXT:...` 文本宏、热启停。
+- **豆包 ASR 流式识别 + 二次纠错**：16 kHz / 单声道 / PCM16，20 ms 一帧；松手后智能文字整理，失败沿用原文。
+- **非阻塞流式上屏**：独立串行 `TyperWorker` + `SendInput` + `KEYEVENTF_UNICODE`，按 Grapheme Cluster 对齐公共前缀并最小 diff 替换。
+- **悬浮麦克风标志 + 系统托盘**：底部居中纯 Win32 像素级透明分层窗口，不抢焦点、可点击穿透；自绘 5 状态托盘图标。
+- **本地网页控制台**：`http://127.0.0.1:18787`（仅回环 + Host/Origin 校验），状态 / 语音 / 按键 / 手机遥控 / 设置 / 日志。
+
+---
 
 ## 已知注意事项
 
-- **普通按键需要 USBPcap**：语音功能完全不依赖 USBPcap；如需接管方向键 / OK / 返回 / 主页 / 音量等 14 个普通按键，请先安装 [USBPcap](https://desowin.org/usbpcap/) 并重启系统。未安装或在「按键」页关闭「启用普通按键」时，程序自动跳过采集，不影响语音功能。
-- **输入框焦点**：松手后的最终替换依赖输入框仍然是按语音键前那个有焦点的框；按下瞬间即记录前景窗口句柄，中间若切走窗口，程序会自动停止退格替换避免误删其他窗口内容。
-- **应用兼容性**：`SendInput` Unicode 在记事本、浏览器、Electron / 常见聊天输入框可用；某些终端或自绘编辑器对合成的 Unicode 事件支持不同（与旧版打字键的限制同类）。
-- **二次纠错耗时**：`text_organization` 是整句大模型整理，通常几百毫秒到几秒；此时标志为橙色。
-- **服务端行为**：偶发 `service discovery failure`（服务端后端路由/风控）时程序会自动换新凭据、稍等重试（最多 2 次）。仍然失败会在日志里写明原因。
-- **凭据**：`doubao_creds.json` 里是匿名设备标识 + token，等同账号身份，不要提交/发给别人；删除该文件后重启即可重新注册。
-- **网络**：默认直连豆包域名；使用 TUN 模式的代理可直接工作。若依赖 HTTP 代理环境变量，请在系统层用 TUN / 全局代理。
+- **USBPcap**：普通按键接管需安装 [USBPcap](https://desowin.org/usbpcap/) 并重启；未安装不影响语音功能。
+- **输入框焦点**：松手上屏替换依赖仍聚焦语音前输入框；中途切走窗口会自动停止退格避免误删其他窗口内容。
+- **权限**：手机端首次语音需要 `RECORD_AUDIO` 运行时权限；Android 12+ 使用蓝牙 HID 需要 `BLUETOOTH_CONNECT` 权限；Android 9 以下无法使用蓝牙 HID 免上位机模式。
+- **蓝牙 HID 文本宏**：仅支持 ASCII；中文文本宏（如「继续」「总结成精简要点」）在蓝牙模式下会提示切回 WiFi / USB，或使用动作的 `hid_fallback` 降级按键。
+- **凭据安全**：`doubao_creds.json`、`config.json`（含 `mobile_pin` / `mobile_tokens`）与 `presets.json` 均为本地运行时文件，已写入 `.gitignore`，不要提交到仓库。
+- **服务端行为**：偶发 `service discovery failure` 时程序会自动换新凭据并重试（最多 2 次）。
+- **构建缓存**：Android `jniLibs` 由 `scripts/build-android-rust.*` 生成且已忽略，提交仓库的只有源码与构建脚本。
+
+---
 
 ## 更新记录
 
-- **v0.2.2（2026-12-22）**：统一事件循环零待机轮询（0% 待机 CPU）；ASR 收尾阶段节流与回包处理、凭据/润色可取消打断且不持锁做网络请求；排队语音段补齐 180ms 尾音宽限与 ADPCM 重置；`compute_diff` 按 Grapheme Cluster 对齐 + 独立串行 `TyperWorker` 非阻塞上屏；BLE `ConnectionStatusChanged` 事件驱动断线检测；USBPcap 按需热启停、严格 IN/ACL/L2CAP 校验、多设备 ACL Handle 防误触发与可配置 `att_hid_handle`；异步控制台 HTTP 服务 + `log_seq` 增量日志轮询 + 配置保存真实回执；Error 静止帧停定时器 + 自绘 5 状态托盘图标；前端事件委托防全表重建与 AGC 滑块联动。
-- **v0.2.1（2026-12-21）**：修复连续说话时上一段收尾被新按键取消导致「松手前几秒内容丢失」；松手后多收 180ms 尾巴音频；按住松开帧丢失/音频流停止 3 秒自动按松开收尾；空白识别不再闪红；服务端提前结束且有文字时自动续接聆听。
-- v0.2.0（2026-12-21）：悬浮标志固定在主屏底部居中；重复按下/聆听 120 秒/润色 25 秒兜底；网页控制台。
+- **v0.3.0（2026-12-23）**：双端 Rust 架构升级（Phase 0–5）——Cargo Workspace + 双端共享 `vibemote-core`（协议 / 12 套 Agent 预设 / HID 复合编码 / PCM16 分帧）；PC 端 `DaemonState` 统一语音与动作状态机、手机 WiFi/USB WebSocket 服务端（PIN/Token 鉴权、UDP 自动发现、有界音频队列）、前景窗口自动跟随、网页控制台「手机遥控」页；Android 原生核心库（同步 WS 客户端、指数退避重连、10s 心跳 RTT、JNI 桥）与 minSdk 21 的 Kotlin App（Deep Space / Ceramic Light 双主题、Bento 矩阵 + 滚轮条 + 语音主场、WiFi/USB 与蓝牙 HID 双模式、防烧屏暗屏、前台保活、卡片轻编辑）。
+- v0.2.2（2026-12-22）：统一事件循环零待机轮询（0% 待机 CPU）；ASR 收尾阶段节流与回包处理；Grapheme diff 上屏；BLE 事件驱动断线检测；USBPcap 热启停与严格校验；异步控制台 + `log_seq` 增量日志轮询；Error 静止帧停定时器 + 自绘 5 状态托盘图标。
+- v0.2.1（2026-12-21）：修复连续说话上一段收尾被新按键取消导致内容丢失；松手后多收 180 ms 尾巴音频；空白识别不再闪红；服务端提前结束且有文字时自动续接聆听。
+- v0.2.0（2026-12-21）：悬浮标志固定在主屏底部居中；重复按下 / 聆听 120 秒 / 润色 25 秒兜底；网页控制台。
+
+---
 
 ## 参考与致谢
 
-- 原项目：[Tilkmilk/vibe-mote](https://github.com/Tilkmilk/vibe-mote)（MIT）—— Google TV 遥控器语音/按键桥接、ATVV 音频参数与工程经验均来自它。
-- 豆包输入法 ASR 协议逆向笔记：`John-L-CN/doubaoime-asr-reverse`（APK 1.5.10；匿名注册 + `settings` 取 `app_key` + WebSocket Protobuf + `text_organization` scene=6）。
-- 社区 Node 实现 `@ziuchen/doubaoime-asr@1.0.0`（MIT）—— 协议常量交叉验证参考。
+- **上游原项目**：[Tilkmilk/vibe-mote](https://github.com/Tilkmilk/vibe-mote)（MIT License）—— 本项目的最初起源：Google TV 遥控器 ATVV 语音 / 按键桥接、音频参数与网页控制台初始美学均源于它，谨向原作者致以诚挚感谢。
+- **社区协议交叉参考**：`@ziuchen/doubaoime-asr@1.0.0`（MIT License）。
+- **底层驱动**：[USBPcap](https://desowin.org/usbpcap/) —— Windows 端免注入原生接管 Chromecast 遥控器普通按键。
+- **Rust 侧开源库**：`windows-rs`（MIT / Apache-2.0）、`tokio`（MIT）、`tokio-tungstenite`（MIT）、`tungstenite`（MIT）、`futures-util`（MIT / Apache-2.0）、`serde` / `serde_json`（MIT / Apache-2.0）、`ureq`（MIT / Apache-2.0）、`unicode-segmentation`（MIT / Apache-2.0）、`uuid`（MIT / Apache-2.0）、`jni-rs`（MIT / Apache-2.0）、`cargo-ndk`（MIT / Apache-2.0）。
+- **Android 侧开源库**：`AndroidX`（Apache-2.0：AppCompat、Core KTX、ConstraintLayout、RecyclerView）、`Kotlin Coroutines`（Apache-2.0）。
 
 ## License
 

@@ -1,0 +1,18 @@
+[package]
+name = "vibemote-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "VibeMote Android 5.0+ 原生核心库：同步 WS 客户端、UDP 发现、PCM 分帧、HID 编码与 JNI 桥"
+
+[lib]
+name = "vibemote_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+vibemote-core = { path = "../vibemote-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 纯同步明文 ws://（局域网/USB），不启用 TLS；handshake 仅提供 HTTP Upgrade 客户端握手
+tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
+jni = "0.21"

@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Deep Space OLED 深空黑 -->
+    <color name="ds_bg">#000000</color>
+    <color name="ds_surface">#141416</color>
+    <color name="ds_surface_elevated">#1C1C1E</color>
+    <color name="ds_stroke">#1AFFFFFF</color>
+    <color name="ds_accent">#0A84FF</color>
+    <color name="ds_listening">#30D158</color>
+    <color name="ds_polishing">#FF9F0A</color>
+    <color name="ds_error">#FF453A</color>
+    <color name="ds_text_primary">#FFFFFF</color>
+    <color name="ds_text_secondary">#B3B3BC</color>
+    <color name="ds_text_tertiary">#707078</color>
+    <color name="ds_ripple">#33FFFFFF</color>
+
+    <!-- Ceramic Light 陶瓷白 -->
+    <color name="cl_bg">#F2F2F7</color>
+    <color name="cl_surface">#FFFFFF</color>
+    <color name="cl_surface_elevated">#FFFFFF</color>
+    <color name="cl_stroke">#14000000</color>
+    <color name="cl_accent">#0A84FF</color>
+    <color name="cl_listening">#30D158</color>
+    <color name="cl_polishing">#FF9F0A</color>
+    <color name="cl_error">#FF453A</color>
+    <color name="cl_text_primary">#111114</color>
+    <color name="cl_text_secondary">#5C5C66</color>
+    <color name="cl_text_tertiary">#9A9AA3</color>
+    <color name="cl_ripple">#1F000000</color>
+
+    <color name="black">#000000</color>
+    <color name="white">#FFFFFF</color>
+    <color name="dim_clock">#8AFFFFFF</color>
+</resources>

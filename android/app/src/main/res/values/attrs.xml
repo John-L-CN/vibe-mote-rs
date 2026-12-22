@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <attr name="vm_background" format="color" />
+    <attr name="vm_surface" format="color" />
+    <attr name="vm_surface_elevated" format="color" />
+    <attr name="vm_stroke" format="color" />
+    <attr name="vm_accent" format="color" />
+    <attr name="vm_listening" format="color" />
+    <attr name="vm_polishing" format="color" />
+    <attr name="vm_error" format="color" />
+    <attr name="vm_text_primary" format="color" />
+    <attr name="vm_text_secondary" format="color" />
+    <attr name="vm_text_tertiary" format="color" />
+    <attr name="vm_ripple" format="color" />
+</resources>

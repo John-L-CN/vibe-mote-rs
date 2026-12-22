@@ -1,0 +1,1404 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VibeMote 控制台</title>
+<style>
+/* 配色沿用原版 vibe-mote 网页控制台：Radix slate 灰阶 + DeepSeek 品牌蓝 */
+:root{
+  --gray-1:#fcfcfd; --gray-2:#f9f9fb; --gray-3:#f0f0f3; --gray-4:#e8e8ec;
+  --gray-5:#e0e1e6; --gray-6:#d9d9e0; --gray-7:#cdced6; --gray-8:#b9bbc6;
+  --gray-9:#8b8d98; --gray-10:#80838d; --gray-11:#60646c; --gray-12:#1c2024;
+  --accent-1:#f7f9ff; --accent-2:#eff3ff; --accent-3:#e1e8ff; --accent-4:#d2dbff;
+  --accent-5:#c0cdff; --accent-6:#aabaff; --accent-7:#8fa3fb; --accent-8:#6c85f8;
+  --accent-9:#4d6bfe; --accent-10:#3f5be8; --accent-11:#3b4fd8; --accent-12:#1e2a6b;
+  --ok:#30a46c; --ok-3:#e6f6eb; --ok-6:#adddc0; --ok-text:#30a46c; --ok-12:#193b2d;
+  --warn:#ffc53d; --warn-3:#fff7c2; --warn-6:#f3d673; --warn-text:#e2a336; --warn-12:#4f3422;
+  --bad:#e5484d; --bad-3:#feebec; --bad-4:#ffdbdc; --bad-6:#fdbdbe; --bad-text:#e5484d; --bad-12:#641723;
+  --bg:var(--gray-2); --panel:#ffffff; --panel-2:var(--gray-1);
+  --elevated:#ffffff; --elevated-hover:var(--gray-3); --hover:var(--gray-3);
+  --line:var(--gray-6); --line-soft:var(--gray-5); --line-strong:var(--gray-6);
+  --fg:var(--gray-12); --muted:var(--gray-11); --muted-2:var(--gray-10);
+  --accent:var(--accent-9); --accent-hover:var(--accent-10); --accent-fg:#ffffff; --focus:var(--accent-8);
+  --radius:12px; --radius-sm:8px; --radius-pill:999px;
+  --shadow-1:0 1px 2px rgba(28,32,36,.06),0 1px 3px rgba(28,32,36,.05);
+  --shadow-2:0 14px 34px -14px rgba(28,32,36,.28);
+  --glow:0 0 0 1px rgba(77,107,254,.30),0 8px 20px -10px rgba(77,107,254,.38);
+  --ease:cubic-bezier(.2,.8,.2,1); --dur:.16s;
+}
+[data-theme="dark"]{
+  --gray-1:#111113; --gray-2:#18191b; --gray-3:#212225; --gray-4:#272a2d;
+  --gray-5:#2e3135; --gray-6:#363a3f; --gray-7:#43484e; --gray-8:#5a6169;
+  --gray-9:#696e77; --gray-10:#777b84; --gray-11:#b0b4ba; --gray-12:#edeef0;
+  --accent-1:#11131c; --accent-2:#171c2e; --accent-3:#1f2a4a; --accent-4:#27365f;
+  --accent-5:#304478; --accent-6:#3b5594; --accent-7:#4a69b0; --accent-8:#5c7fd0;
+  --accent-9:#4d6bfe; --accent-10:#5f7bff; --accent-11:#a9b9ff; --accent-12:#dbe2ff;
+  --ok-3:#132d21; --ok-6:#20573e; --ok-12:#b1f1cb;
+  --warn-3:#302008; --warn-6:#5c3d05; --warn-12:#ffe7b3;
+  --bad-3:#3b1219; --bad-4:#500f1c; --bad-6:#72232d; --bad-text:#ff9592; --bad-12:#ffd1d9;
+  --bg:var(--gray-1); --panel:var(--gray-2); --panel-2:var(--gray-1);
+  --elevated:var(--gray-3); --elevated-hover:var(--gray-4); --hover:var(--gray-3);
+  --line:var(--gray-6); --line-soft:var(--gray-5); --line-strong:var(--gray-8);
+  --shadow-1:0 1px 2px rgba(0,0,0,.24); --shadow-2:0 12px 34px -14px rgba(0,0,0,.72);
+  --glow:0 0 0 1px rgba(77,107,254,.45),0 8px 22px -10px rgba(77,107,254,.55);
+}
+*{box-sizing:border-box}
+[hidden]{display:none !important}
+html,body{margin:0;padding:0;max-width:100%}
+body{
+  background:var(--bg); color:var(--fg);
+  font-family:system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
+  font-size:14px; line-height:1.55; overflow-x:hidden; -webkit-font-smoothing:antialiased;
+}
+body::before{
+  content:""; position:fixed; inset:0 0 auto 0; height:420px; pointer-events:none; z-index:0;
+  background:
+    radial-gradient(880px 380px at 20% -14%, rgba(77,107,254,.11), transparent 66%),
+    radial-gradient(660px 320px at 88% -20%, rgba(77,107,254,.07), transparent 70%);
+}
+[data-theme="dark"] body::before{
+  background:
+    radial-gradient(820px 340px at 22% -12%, rgba(77,107,254,.20), transparent 68%),
+    radial-gradient(620px 300px at 88% -18%, rgba(77,107,254,.12), transparent 70%);
+}
+::selection{background:rgba(76,141,255,.32)}
+*{scrollbar-width:thin;scrollbar-color:var(--gray-6) transparent}
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:var(--gray-6);border:3px solid transparent;border-radius:999px;background-clip:content-box}
+
+.app{position:relative;z-index:1;display:flex;align-items:stretch;min-height:100vh}
+.sidebar{
+  flex:0 0 216px; width:216px; background:var(--panel-2); border-right:1px solid var(--line);
+  padding:18px 14px; display:flex; flex-direction:column; gap:18px;
+  position:sticky; top:0; height:100vh; overflow-y:auto;
+}
+.main{flex:1 1 auto; min-width:0; display:flex; flex-direction:column}
+.topbar{
+  display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;
+  padding:16px 24px; border-bottom:1px solid var(--line);
+  background:var(--panel-2); backdrop-filter:blur(10px); position:sticky; top:0; z-index:5;
+}
+[data-theme="dark"] .topbar{background:rgba(13,16,32,.82)}
+.page-title{font-size:16px;font-weight:600;letter-spacing:.2px;display:flex;align-items:center;gap:9px}
+.page-title::before{content:"";width:4px;height:17px;border-radius:2px;background:var(--accent)}
+.content{padding:22px 24px 44px;width:100%;max-width:1080px}
+.topbar-right{display:flex;align-items:center;gap:10px;margin-left:auto;min-width:0}
+
+.brand{display:flex;align-items:center;gap:10px;min-width:0}
+.brand-mark{
+  flex:0 0 32px;width:32px;height:32px;border-radius:var(--radius-sm);
+  background:var(--accent-3);border:1px solid var(--accent-8);
+  display:flex;align-items:center;justify-content:center;color:var(--accent-11);
+}
+.brand-mark svg{width:17px;height:17px}
+.brand-title{font-size:14px;font-weight:600;white-space:nowrap}
+.brand-sub{font-size:11px;color:var(--muted-2);white-space:nowrap;letter-spacing:.2px}
+.nav{display:flex;flex-direction:column;gap:3px}
+.nav-item{
+  position:relative;display:flex;align-items:center;gap:10px;
+  padding:9px 10px;border-radius:10px;border:1px solid transparent;
+  background:transparent;color:var(--muted);font:inherit;font-size:13.5px;
+  cursor:pointer;text-align:left;transition:background var(--dur) var(--ease),color var(--dur) var(--ease),border-color var(--dur) var(--ease);
+}
+.nav-item:hover{background:var(--hover);color:var(--fg)}
+.nav-item.active{background:var(--accent-3);border-color:var(--accent-6);color:var(--accent-12)}
+.nav-item.active svg{color:var(--accent-9)}
+.nav-item.active::before{
+  content:"";position:absolute;left:-14px;top:50%;transform:translateY(-50%);
+  width:3px;height:18px;border-radius:2px;background:var(--accent);
+}
+.nav-item svg{width:16px;height:16px;flex:0 0 16px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.conn{display:flex;align-items:center;gap:8px;margin-top:auto;padding:9px 10px;border-top:1px solid var(--line-soft);font-size:12.5px;color:var(--muted)}
+.conn-dot{width:8px;height:8px;border-radius:50%;background:var(--muted-2);flex:0 0 8px}
+.conn.on .conn-dot{background:var(--ok)}
+.conn.off .conn-dot{background:var(--bad)}
+.conn.on{color:var(--ok-12)}
+
+.signal{display:flex;align-items:center;gap:9px;font-size:12.5px;color:var(--muted);border:1px solid var(--line);background:var(--gray-2);padding:6px 12px;border-radius:999px;max-width:100%}
+.signal #sigText{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sig-dot{width:9px;height:9px;border-radius:50%;background:var(--gray-7);flex:0 0 9px}
+.signal.on .sig-dot{background:var(--ok)}
+.signal.off .sig-dot{background:var(--warn)}
+.icon-btn{
+  width:32px;height:32px;border-radius:50%;border:1px solid var(--line);background:var(--gray-2);
+  color:var(--muted);cursor:pointer;font-size:15px;line-height:1;display:flex;align-items:center;justify-content:center;
+}
+.icon-btn:hover{background:var(--hover);color:var(--fg)}
+
+.card{background:var(--panel);border:1px solid var(--line-strong);border-radius:var(--radius);padding:16px 18px;box-shadow:var(--shadow-1);min-width:0}
+.card + .card{margin-top:14px}
+.card-title{font-size:13px;font-weight:600;color:var(--gray-12);letter-spacing:.3px;margin-bottom:12px;display:flex;align-items:center;gap:8px}
+.card-title::before{content:"";width:4px;height:15px;border-radius:2px;background:var(--accent)}
+.btn{
+  font:inherit;font-size:13px;padding:8px 13px;border-radius:var(--radius-sm);
+  border:1px solid var(--line);background:var(--elevated);color:var(--fg);cursor:pointer;white-space:nowrap;
+  transition:background var(--dur) var(--ease),border-color var(--dur) var(--ease),transform .06s var(--ease);
+}
+.btn:hover{background:var(--elevated-hover);border-color:var(--line-strong)}
+.btn:active{transform:translateY(1px)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-fg);font-weight:600}
+.btn.primary:hover{background:var(--accent-hover);border-color:var(--accent-hover);box-shadow:var(--glow)}
+.btn.danger{color:var(--bad-12);border-color:var(--bad-6);background:var(--bad-3)}
+.btn.danger:hover{background:var(--bad-4);border-color:var(--bad-6)}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.btn:disabled:hover{background:var(--elevated)}
+.btn.danger:disabled:hover{background:var(--bad-3)}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.toolbar{display:flex;gap:9px;align-items:center;flex-wrap:wrap;margin-bottom:14px}
+.hint{font-size:11.6px;color:var(--muted-2);margin-top:6px;line-height:1.6}
+.hint code{background:var(--gray-3);border:1px solid var(--line);border-radius:6px;padding:1px 6px;font-family:ui-monospace,Consolas,"Cascadia Mono",monospace;font-size:12px}
+.note{font-size:13px;color:var(--muted);margin:0;line-height:1.75}
+.field + .field{margin-top:14px}
+.field > label{display:block;font-size:12px;color:var(--muted);margin-bottom:6px;letter-spacing:.2px}
+input[type=text],select,textarea{
+  font:inherit;font-size:13px;color:var(--fg);background:var(--gray-2);
+  border:1px solid var(--line);border-radius:9px;padding:8px 10px;
+  outline:none;max-width:100%;min-width:0;transition:border-color .15s,box-shadow .15s;
+}
+input[type=text]{width:100%}
+input[type=text]:focus,select:focus,textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(76,141,255,.12)}
+.inline-input{max-width:360px;flex:1 1 220px}
+.switch{display:inline-flex;align-items:center;gap:10px;cursor:pointer;user-select:none;font-size:13px;color:var(--fg);padding:3px 0}
+.switch input{
+  appearance:none;-webkit-appearance:none;width:36px;height:20px;border-radius:var(--radius-pill);
+  background:var(--gray-5);border:1px solid var(--line);position:relative;transition:background var(--dur) var(--ease),border-color var(--dur) var(--ease);
+  cursor:pointer;flex:0 0 36px;margin:0;
+}
+.switch input:checked{background:var(--accent);border-color:var(--accent)}
+.switch input::after{content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:#ffffff;box-shadow:0 1px 2px rgba(28,32,36,.28);transition:transform var(--dur) var(--ease)}
+.switch input:checked::after{transform:translateX(16px)}
+[data-theme="dark"] .switch input::after{background:var(--gray-12)}
+.switch-row + .switch-row{margin-top:10px}
+input[type=range]{appearance:none;-webkit-appearance:none;width:100%;max-width:320px;height:4px;border-radius:var(--radius-pill);background:var(--gray-5);outline:none;cursor:pointer}
+input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;width:16px;height:16px;border-radius:50%;background:var(--accent);border:2px solid var(--bg);cursor:pointer}
+
+.rows{display:flex;flex-direction:column}
+.srow{display:flex;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid var(--line-soft);font-size:13px;min-width:0}
+.srow:last-child{border-bottom:none}
+.srow .k{color:var(--muted);flex:0 0 108px}
+.srow .v{color:var(--fg);min-width:0;word-break:break-all;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--muted-2);flex:0 0 8px;display:inline-block}
+.dot.ok{background:var(--ok)}
+.dot.bad{background:var(--bad)}
+.dot.warn{background:var(--warn)}
+
+.stat-hero{
+  display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;
+  background:linear-gradient(180deg,var(--accent-1),var(--panel));border-color:var(--accent-6);
+}
+.hero-main{min-width:0}
+.hero-line{display:flex;align-items:center;gap:10px;font-size:17px;font-weight:600;flex-wrap:wrap}
+.hero-meta{font-size:12.4px;color:var(--muted);margin-top:6px;word-break:break-word}
+.hero-actions{display:flex;gap:9px;flex-wrap:wrap}
+.pill{font-size:12px;font-weight:600;padding:3px 10px;border-radius:var(--radius-pill);border:1px solid var(--accent-6);background:var(--accent-2);color:var(--accent-11);white-space:nowrap}
+.pill.ok{color:var(--ok-12);border-color:var(--ok-6);background:var(--ok-3)}
+.pill.bad{color:var(--bad-12);border-color:var(--bad-6);background:var(--bad-3)}
+.pill.warn{color:var(--warn-12);border-color:var(--warn-6);background:var(--warn-3)}
+
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:start;margin-top:14px}
+.grid .card{margin-top:0}
+.text-box{
+  border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--gray-2);
+  padding:10px 12px;font-size:13.5px;line-height:1.7;word-break:break-word;white-space:pre-wrap;
+  min-height:42px;color:var(--fg);
+}
+.text-box.empty{color:var(--muted-2)}
+.text-box.err{border-color:var(--bad-6);background:var(--bad-3);color:var(--bad-12)}
+
+.log-box{
+  background:var(--gray-1);border:1px solid var(--line);border-radius:var(--radius);
+  padding:12px 14px;height:min(62vh,560px);overflow-y:auto;overflow-x:hidden;
+  font-family:ui-monospace,Consolas,"Cascadia Mono",monospace;font-size:12.2px;line-height:1.72;
+}
+.log-line{color:var(--gray-11);white-space:pre-wrap;word-break:break-word}
+.log-empty{color:var(--muted-2)}
+
+.toast-wrap{position:fixed;right:18px;bottom:18px;display:flex;flex-direction:column;gap:8px;z-index:50;max-width:min(340px,86vw)}
+.toast{border:1px solid var(--line);background:var(--elevated);color:var(--fg);border-radius:var(--radius);padding:10px 14px;font-size:12.8px;box-shadow:var(--shadow-2);animation:toastin .2s ease;word-break:break-word}
+.toast.bad{border-color:var(--bad-6);background:var(--bad-3);color:var(--bad-12)}
+@keyframes toastin{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+.tabnum{font-variant-numeric:tabular-nums}
+
+/* ===================== 拟真 Chromecast 遥控器按键页 ===================== */
+.keys-split{display:grid;grid-template-columns:286px minmax(0,1fr);gap:18px;align-items:start}
+.remote-stage{display:flex;justify-content:center;align-items:flex-start;padding:10px 6px 6px}
+.remote-wrap{position:relative;display:flex;align-items:center}
+.remote-body{
+  width:196px;padding:20px 18px 24px;border-radius:56px;
+  background:linear-gradient(180deg,#ffffff 0%,#f1f3f8 100%);
+  border:1.5px solid var(--gray-6);
+  box-shadow:0 18px 36px -14px rgba(28,32,36,.22),inset 0 2px 4px rgba(255,255,255,.9),inset 0 -3px 8px rgba(28,32,36,.06);
+  display:flex;flex-direction:column;align-items:center;gap:14px;
+}
+[data-theme="dark"] .remote-body{
+  background:linear-gradient(180deg,#252830 0%,#1a1c22 100%);
+  border-color:var(--gray-7);
+  box-shadow:0 20px 40px -14px rgba(0,0,0,.7),inset 0 1px 2px rgba(255,255,255,.08);
+}
+.rm-dpad{
+  position:relative;width:136px;height:136px;border-radius:50%;
+  background:var(--gray-2);border:1.5px solid var(--gray-6);
+  box-shadow:inset 0 2px 6px rgba(0,0,0,.07);
+}
+[data-theme="dark"] .rm-dpad{background:#16181d;border-color:#3a3f4a;box-shadow:inset 0 2px 8px rgba(0,0,0,.45)}
+.rm-btn{
+  border:1px solid var(--gray-6);background:var(--panel);color:var(--fg);
+  cursor:pointer;font:inherit;display:flex;flex-direction:column;align-items:center;justify-content:center;
+  transition:transform .08s var(--ease),background .14s,border-color .14s,box-shadow .14s;
+  padding:0;user-select:none;
+}
+.rm-btn:hover{border-color:var(--accent-8);background:var(--accent-1)}
+.rm-btn.selected{border-color:var(--accent);box-shadow:0 0 0 2.5px rgba(77,107,254,.28);background:var(--accent-2)}
+.rm-btn.active{transform:scale(.92);background:var(--accent) !important;border-color:var(--accent) !important;color:#fff !important;box-shadow:0 0 18px rgba(77,107,254,.55)}
+.rm-btn.active .rm-sub{color:rgba(255,255,255,.9) !important}
+.rm-dir{
+  position:absolute;width:44px;height:36px;border-radius:12px;border-color:transparent;background:transparent;
+}
+.rm-dir:hover{background:rgba(77,107,254,.10);border-color:transparent}
+.rm-dir.selected{background:var(--accent-2);border-color:var(--accent)}
+.rm-dir.up{top:4px;left:50%;transform:translateX(-50%)}
+.rm-dir.down{bottom:4px;left:50%;transform:translateX(-50%)}
+.rm-dir.left{left:4px;top:50%;transform:translateY(-50%);width:36px;height:44px}
+.rm-dir.right{right:4px;top:50%;transform:translateY(-50%);width:36px;height:44px}
+.rm-ok{
+  position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);
+  width:52px;height:52px;border-radius:50%;
+  box-shadow:0 2px 6px rgba(0,0,0,.10);
+}
+.rm-row{display:grid;grid-template-columns:1fr 1fr;gap:12px;width:100%}
+.rm-circle{width:54px;height:54px;border-radius:50%;margin:0 auto;box-shadow:0 2px 5px rgba(0,0,0,.07)}
+.rm-pill{height:38px;border-radius:12px;width:100%;box-shadow:0 2px 5px rgba(0,0,0,.06)}
+.rm-voice{
+  background:linear-gradient(145deg,#4d6bfe,#3652e0) !important;
+  border-color:#3652e0 !important;color:#fff !important;cursor:default;
+}
+.rm-voice .rm-sub{color:rgba(255,255,255,.88) !important}
+.rm-yt .rm-ic{color:#e52d27;font-weight:700;font-size:11.5px}
+.rm-nf .rm-ic{color:#d81f26;font-weight:800;font-size:10.5px;letter-spacing:.3px}
+.rm-ic{font-size:14px;line-height:1.1;font-weight:600}
+.rm-sub{font-size:9.8px;color:var(--accent-11);line-height:1.15;margin-top:1px;max-width:92%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rm-logo{font-size:11px;font-weight:700;color:var(--muted-2);letter-spacing:1px;margin-top:4px}
+.rm-rocker{
+  margin-left:8px;display:flex;flex-direction:column;gap:4px;
+  padding:5px 4px;border-radius:14px;background:var(--gray-3);border:1px solid var(--gray-6);
+}
+.rm-vol{width:46px;height:52px;border-radius:10px}
+
+.preset-row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.chip-row{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.chip{
+  font:inherit;font-size:11.8px;padding:4px 9px;border-radius:999px;
+  border:1px solid var(--line);background:var(--gray-2);color:var(--muted);cursor:pointer;
+}
+.chip:hover{border-color:var(--accent-8);color:var(--accent-11);background:var(--accent-1)}
+.guide-table{width:100%;border-collapse:collapse;font-size:12.6px;margin-top:6px}
+.guide-table th,.guide-table td{padding:7px 8px;border-bottom:1px solid var(--line-soft);text-align:left;vertical-align:middle}
+.guide-table th{font-size:11.6px;color:var(--muted-2);font-weight:600}
+.guide-table tr:last-child td{border-bottom:none}
+.guide-table tr.is-sel{background:var(--accent-1)}
+.guide-table tr{cursor:pointer}
+.guide-table code{background:var(--gray-3);border:1px solid var(--line);border-radius:6px;padding:1px 6px;font-family:ui-monospace,Consolas,monospace;font-size:11.6px}
+
+@media (max-width:900px){
+  .grid{grid-template-columns:1fr}
+  .keys-split{grid-template-columns:1fr}
+}
+@media (max-width:760px){
+  .app{flex-direction:column}
+  .sidebar{position:static;height:auto;width:auto;flex:0 0 auto;border-right:none;border-bottom:1px solid var(--line);padding:14px;gap:12px}
+  .nav{flex-direction:row;flex-wrap:wrap}
+  .nav-item{padding:7px 10px}
+  .conn{margin-top:4px;border-top:none;padding:4px 2px}
+  .topbar{padding:12px 14px}
+  .content{padding:16px 14px 36px}
+  .srow .k{flex:0 0 88px}
+}
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation-duration:.01ms !important;transition-duration:.01ms !important}
+}
+/* ===== 手机遥控页 ===== */
+.mobile-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:10px}
+.preset-card{position:relative;text-align:left;border:1px solid var(--line);background:var(--panel);border-radius:var(--radius);padding:11px 12px;cursor:pointer;color:var(--fg);font:inherit;transition:border-color var(--dur),background var(--dur),transform var(--dur) var(--ease)}
+.preset-card:hover{background:var(--elevated-hover);transform:translateY(-1px)}
+.preset-card.active{border-color:var(--accent);background:var(--accent-3);box-shadow:var(--glow)}
+.preset-card .pname{font-weight:600;font-size:13.5px;display:flex;align-items:center;gap:6px}
+.preset-card .pdesc{font-size:11.5px;color:var(--muted);margin-top:2px}
+.preset-card .pmeta{font-size:11px;color:var(--muted-2);margin-top:6px}
+.pin-display{font-size:34px;font-weight:700;letter-spacing:.3em;line-height:1.2;font-variant-numeric:tabular-nums}
+.ip-chip{display:inline-flex;align-items:center;padding:5px 10px;border:1px solid var(--line);border-radius:var(--radius-pill);background:var(--panel-2);font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12.5px}
+.usb-cmd{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border:1px dashed var(--line);border-radius:var(--radius-sm);background:var(--panel-2)}
+.usb-cmd code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12.5px;word-break:break-all}
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="7" y="2.5" width="10" height="19" rx="3"></rect>
+          <circle cx="12" cy="7.6" r="1.7"></circle>
+          <path d="M9.6 12.6h.01M12 12.6h.01M14.4 12.6h.01M9.6 15.4h4.8"></path>
+        </svg>
+      </div>
+      <div>
+        <div class="brand-title">VibeMote 控制台</div>
+        <div class="brand-sub">Google TV → 语音输入</div>
+      </div>
+    </div>
+    <nav class="nav" id="nav">
+      <button class="nav-item active" data-page="status" type="button">
+        <svg viewBox="0 0 16 16"><path d="M1.5 8h2.8l1.6-4.2 2.6 8.4 1.8-4.2h4.2"></path></svg>
+        <span>状态</span>
+      </button>
+      <button class="nav-item" data-page="voice" type="button">
+        <svg viewBox="0 0 16 16"><rect x="6" y="1.6" width="4" height="7.6" rx="2"></rect><path d="M3.6 7.4a4.4 4.4 0 0 0 8.8 0M8 11.8v2.6M5.6 14.4h4.8"></path></svg>
+        <span>语音</span>
+      </button>
+      <button class="nav-item" data-page="keys" type="button">
+        <svg viewBox="0 0 16 16"><rect x="1.8" y="3.2" width="12.4" height="9.6" rx="2"></rect><path d="M4.5 6.4h.01M7.2 6.4h.01M9.8 6.4h.01M11.8 6.4h.01M4.5 9.6h7"></path></svg>
+        <span>按键</span>
+      </button>
+      <button class="nav-item" data-page="mobile" type="button">
+        <svg viewBox="0 0 16 16"><rect x="4.6" y="1.5" width="6.8" height="13" rx="1.8"></rect><path d="M7 12.6h2"></path></svg>
+        <span>手机遥控</span>
+      </button>
+      <button class="nav-item" data-page="settings" type="button">
+        <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.2"></circle><path d="M8 1.6v1.8M8 12.6v1.8M1.6 8h1.8M12.6 8h1.8M3.5 3.5l1.3 1.3M11.2 11.2l1.3 1.3M12.5 3.5l-1.3 1.3M4.8 11.2l-1.3 1.3"></path></svg>
+        <span>设置</span>
+      </button>
+      <button class="nav-item" data-page="log" type="button">
+        <svg viewBox="0 0 16 16"><path d="M2.8 4h10.4M2.8 8h10.4M2.8 12h6.2"></path></svg>
+        <span>日志</span>
+      </button>
+    </nav>
+    <div class="conn" id="sideConn">
+      <span class="conn-dot"></span>
+      <span id="sideConnText">等待连接</span>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="page-title" id="pageTitle">状态</div>
+      <div class="topbar-right">
+        <div class="signal" id="signal">
+          <span class="sig-dot"></span>
+          <span id="sigText">等待遥控器信号</span>
+        </div>
+        <button class="icon-btn" id="themeBtn" type="button" title="切换浅色 / 深色主题">☾</button>
+      </div>
+    </header>
+
+    <div class="content">
+      <!-- ==================== 状态 ==================== -->
+      <section class="page" id="page-status">
+        <div class="card stat-hero">
+          <div class="hero-main">
+            <div class="hero-line">
+              <span class="pill" id="heroPill">待命</span>
+              <span id="heroText">正在读取状态…</span>
+            </div>
+            <div class="hero-meta" id="heroMeta">—</div>
+          </div>
+          <div class="hero-actions">
+            <button class="btn danger" id="btnCancel" type="button" disabled>强制结束聆听</button>
+            <button class="btn" id="btnRefresh" type="button">刷新</button>
+          </div>
+        </div>
+
+        <div class="grid">
+          <div class="card">
+            <div class="card-title">运行状态</div>
+            <div class="rows">
+              <div class="srow"><span class="k">遥控器</span><span class="v" id="rConn">—</span></div>
+              <div class="srow"><span class="k">按键通道</span><span class="v" id="rKeys">—</span></div>
+              <div class="srow"><span class="k">蓝牙地址</span><span class="v tabnum" id="rAddr">—</span></div>
+              <div class="srow"><span class="k">当前阶段</span><span class="v" id="rPhase">—</span></div>
+              <div class="srow"><span class="k">悬浮标志</span><span class="v" id="rOverlay">—</span></div>
+              <div class="srow"><span class="k">程序版本</span><span class="v tabnum" id="rVersion">—</span></div>
+              <div class="srow"><span class="k">控制台端口</span><span class="v tabnum" id="rPort">—</span></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">最近识别</div>
+            <div class="text-box empty" id="lastText">还没有识别结果</div>
+            <div class="text-box err" id="lastError" hidden style="margin-top:10px"></div>
+            <div class="hint">松手后会自动做「智能文字整理」；中间结果实时打进当前焦点输入框。</div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:14px">
+          <div class="card-title">使用说明</div>
+          <p class="note">
+            把光标放进任意输入框，<b>按住遥控器语音键</b>说话，屏幕底部中央会出现麦克风胶囊（蓝色聆听 → 橙色润色 → 消失）。<br>
+            如果卡在聆听或润色状态，点上面的「<b>强制结束聆听</b>」、按托盘菜单的「强制结束当前语音」，或直接再按一次语音键重新开始。<br>
+            悬浮标志固定在主屏底部居中，不跟随鼠标；可在「设置」里关闭。
+          </p>
+        </div>
+      </section>
+
+      <!-- ==================== 语音 ==================== -->
+      <section class="page" id="page-voice" hidden>
+        <div class="card">
+          <div class="card-title">识别与润色</div>
+          <div class="switch-row"><label class="switch"><input type="checkbox" id="streaming"><span>流式上屏（边说话边出字）</span></label></div>
+          <div class="hint">关闭后松手才一次性打出最终文本。</div>
+          <div class="switch-row" style="margin-top:12px"><label class="switch"><input type="checkbox" id="organize"><span>二次纠错 / 智能文字整理</span></label></div>
+          <div class="hint">松手后调用豆包「智能文字整理」；失败时沿用 ASR 原文。</div>
+          <div class="switch-row" style="margin-top:12px"><label class="switch"><input type="checkbox" id="space_cn_en_nb"><span>中英数字之间补空格</span></label></div>
+          <div class="switch-row"><label class="switch"><input type="checkbox" id="space_newline"><span>换行处补空格</span></label></div>
+          <div class="switch-row" style="margin-top:12px"><label class="switch"><input type="checkbox" id="context_history"><span>历史上下文（自动带入最近 20 句语境）</span></label></div>
+          <div class="hint">复刻豆包输入法实时上下文，显著提升短句与专有名词识别率。</div>
+          <div class="switch-row" style="margin-top:12px"><label class="switch"><input type="checkbox" id="builtin_hotwords"><span>内置高频开发 / AI 热词（token、API、PR 等）</span></label></div>
+          <div class="hint">与豆包云端动态热词（brand_words）叠加生效。</div>
+          <div class="field" style="margin-top:14px">
+            <label for="hotwords">自定义热词（逗号或换行分隔）</label>
+            <textarea id="hotwords" rows="3" spellcheck="false" style="width:100%;padding:9px 11px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font:inherit;resize:vertical" placeholder="例如：token, 雅雅宝贝, 飞牛, Lucky"></textarea>
+            <div class="hint">同时注入 <code>extra.context.hotwords</code> 与 <code>extra.asr_params.brand_words</code>，最多 200 个。</div>
+          </div>
+          <div class="field" style="margin-top:14px">
+            <label for="app_name">ASR 场景 app_name</label>
+            <input type="text" id="app_name" spellcheck="false" placeholder="com.android.chrome">
+            <div class="hint">豆包 ASR 会话的 <code>extra.app_name</code>，一般保持默认。</div>
+          </div>
+          <div class="row" style="margin-top:16px">
+            <button class="btn primary" type="button" data-save>保存语音设置</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">音频</div>
+          <div class="field">
+            <label for="gain">麦克风增益 <span id="gainVal" style="color:var(--accent-11)">4.0×</span></label>
+            <input type="range" id="gain" min="0.5" max="12" step="0.1" value="4">
+          </div>
+          <div class="field">
+            <label class="switch"><input type="checkbox" id="agc"><span>AGC 自动增益</span></label>
+          </div>
+          <div class="row" style="margin-top:16px">
+            <button class="btn primary" type="button" data-save>保存语音设置</button>
+          </div>
+          <div class="hint">增益与 AGC 保存后立即热生效，下一次按下语音键即按新参数处理。</div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">链路说明</div>
+          <p class="note">
+            遥控器麦克风 → BLE ATVV（ADPCM）→ 16 kHz PCM → 豆包输入法 ASR WebSocket 流式识别 → 独立串行线程 SendInput 上屏 → 松手后豆包二次纠错。<br>
+            语音链路不依赖虚拟声卡、输入法注入或管理员权限；普通按键通过 USBPcap 旁路原生接管，可在「按键」页随时热启停。
+          </p>
+        </div>
+      </section>
+
+      <!-- ==================== 按键 ==================== -->
+      <section class="page" id="page-keys" hidden>
+        <div class="card">
+          <div class="row" style="justify-content:space-between">
+            <div>
+              <div class="card-title" style="margin-bottom:4px">遥控器按键说明与映射</div>
+              <div class="hint" style="margin-top:0">点击左侧遥控器上的任意键即可改键；按下实体遥控器按键时，对应键帽会实时高亮。</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="keys_enabled"><span>启用普通按键</span></label>
+          </div>
+          <div class="preset-row">
+            <button class="btn" type="button" data-preset="web_ai">套用：AGY / DSH 网页版（推荐）</button>
+            <button class="btn" type="button" data-preset="desktop">套用：通用桌面导航</button>
+            <button class="btn" type="button" data-preset="coding">套用：AI 审批 / Coding</button>
+            <button class="btn primary" type="button" data-save style="margin-left:auto">保存按键映射</button>
+          </div>
+        </div>
+
+        <div class="keys-split" style="margin-top:14px">
+          <!-- 左侧：Google TV / Chromecast 遥控器实物交互图 -->
+          <div class="card">
+            <div class="card-title">Chromecast 遥控器图解</div>
+            <div class="remote-stage">
+              <div class="remote-wrap">
+                <div class="remote-body">
+                  <div class="rm-dpad">
+                    <button class="rm-btn rm-dir up" type="button" data-rkey="up" title="方向键 上"><span class="rm-ic">▲</span><span class="rm-sub" data-rlabel="up"></span></button>
+                    <button class="rm-btn rm-dir down" type="button" data-rkey="down" title="方向键 下"><span class="rm-ic">▼</span><span class="rm-sub" data-rlabel="down"></span></button>
+                    <button class="rm-btn rm-dir left" type="button" data-rkey="left" title="方向键 左"><span class="rm-ic">◀</span><span class="rm-sub" data-rlabel="left"></span></button>
+                    <button class="rm-btn rm-dir right" type="button" data-rkey="right" title="方向键 右"><span class="rm-ic">▶</span><span class="rm-sub" data-rlabel="right"></span></button>
+                    <button class="rm-btn rm-ok" type="button" data-rkey="ok" title="OK 确认"><span class="rm-ic">OK</span><span class="rm-sub" data-rlabel="ok"></span></button>
+                  </div>
+
+                  <div class="rm-row">
+                    <button class="rm-btn rm-circle" type="button" data-rkey="back" title="返回"><span class="rm-ic">←</span><span class="rm-sub" data-rlabel="back"></span></button>
+                    <button class="rm-btn rm-circle rm-voice" type="button" title="语音键（固定按住说话）"><span class="rm-ic">🎤</span><span class="rm-sub">按住说话</span></button>
+                  </div>
+
+                  <div class="rm-row">
+                    <button class="rm-btn rm-circle" type="button" data-rkey="home" title="主页"><span class="rm-ic">⌂</span><span class="rm-sub" data-rlabel="home"></span></button>
+                    <button class="rm-btn rm-circle" type="button" data-rkey="mute" title="静音"><span class="rm-ic">🔇</span><span class="rm-sub" data-rlabel="mute"></span></button>
+                  </div>
+
+                  <div class="rm-row">
+                    <button class="rm-btn rm-pill rm-yt" type="button" data-rkey="youtube" title="YouTube"><span class="rm-ic">▶ YT</span><span class="rm-sub" data-rlabel="youtube"></span></button>
+                    <button class="rm-btn rm-pill rm-nf" type="button" data-rkey="netflix" title="Netflix"><span class="rm-ic">NETFLIX</span><span class="rm-sub" data-rlabel="netflix"></span></button>
+                  </div>
+
+                  <div class="rm-row">
+                    <button class="rm-btn rm-circle" type="button" data-rkey="power" title="电源"><span class="rm-ic">⏻</span><span class="rm-sub" data-rlabel="power"></span></button>
+                    <button class="rm-btn rm-circle" type="button" data-rkey="input" title="输入源"><span class="rm-ic">⇥</span><span class="rm-sub" data-rlabel="input"></span></button>
+                  </div>
+
+                  <div class="rm-logo">G · TV</div>
+                </div>
+
+                <div class="rm-rocker" title="机身右侧音量键">
+                  <button class="rm-btn rm-vol" type="button" data-rkey="volup" title="音量 +"><span class="rm-ic">＋</span><span class="rm-sub" data-rlabel="volup"></span></button>
+                  <button class="rm-btn rm-vol" type="button" data-rkey="voldown" title="音量 -"><span class="rm-ic">－</span><span class="rm-sub" data-rlabel="voldown"></span></button>
+                </div>
+              </div>
+            </div>
+            <div class="hint" style="text-align:center">蓝色 🎤 键固定为豆包实时语音输入；其余 14 个键均由 USBPcap 原生接管。</div>
+          </div>
+
+          <!-- 右侧：选中按键编辑 + 完整按键说明表 -->
+          <div>
+            <div class="card">
+              <div class="card-title">编辑按键：<span id="editKeyTitle" style="color:var(--accent-11)">OK 确认</span></div>
+              <div class="field">
+                <label for="editKeyInput">触发快捷键 / 动作</label>
+                <div class="row">
+                  <input type="text" id="editKeyInput" class="inline-input" spellcheck="false" placeholder="留空禁用（如 ENTER / CTRL+PAGEUP / SCROLL_UP / TEXT:继续）">
+                  <button class="btn primary" type="button" data-save>保存</button>
+                </div>
+                <div class="chip-row" id="quickChips">
+                  <button class="chip" type="button" data-fill="ENTER">ENTER 发送</button>
+                  <button class="chip" type="button" data-fill="ESC">ESC 停止</button>
+                  <button class="chip" type="button" data-fill="SCROLL_UP">滚屏↑</button>
+                  <button class="chip" type="button" data-fill="SCROLL_DOWN">滚屏↓</button>
+                  <button class="chip" type="button" data-fill="CTRL+PAGEUP">上一标签</button>
+                  <button class="chip" type="button" data-fill="CTRL+PAGEDOWN">下一标签</button>
+                  <button class="chip" type="button" data-fill="ALT+TAB">切窗口</button>
+                  <button class="chip" type="button" data-fill="CTRL+T">新标签</button>
+                  <button class="chip" type="button" data-fill="CTRL+R">刷新</button>
+                  <button class="chip" type="button" data-fill="CTRL+Z">撤销</button>
+                  <button class="chip" type="button" data-fill="TEXT:继续">打字:继续</button>
+                  <button class="chip" type="button" data-fill="">留空禁用</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-title">全部按键功能速查表</div>
+              <table class="guide-table">
+                <thead>
+                  <tr><th>遥控器按键</th><th>当前映射</th><th>说明</th></tr>
+                </thead>
+                <tbody id="keyGuideBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 手机遥控 ==================== -->
+      <section class="page" id="page-mobile" hidden>
+        <div class="grid">
+          <div class="card">
+            <div class="card-title">手机遥控 · 局域网 / USB</div>
+            <div class="field" style="margin-top:12px">
+              <label>局域网地址（WebSocket 端口 <span id="mPort" class="tabnum">18788</span>）</label>
+              <div class="row" id="mAddrs" style="flex-wrap:wrap;gap:8px;align-items:center"></div>
+              <div class="hint">手机与电脑连接同一局域网，打开 VibeMote App → WiFi / USB，填入上方 IP 与下方 6 位配对码。</div>
+            </div>
+            <div class="field" style="margin-top:14px">
+              <label>6 位配对码</label>
+              <div class="row" style="align-items:center;gap:14px;flex-wrap:wrap">
+                <div class="pin-display" id="mPin">------</div>
+                <button class="btn" id="btnRefreshPin" type="button">刷新配对码</button>
+              </div>
+              <div class="hint">首次用配对码连接后，设备会获得持久 Token，下次自动免配对码重连。</div>
+            </div>
+            <div class="row" style="margin-top:12px;gap:10px;flex-wrap:wrap;align-items:center">
+              <button class="btn danger" id="btnRevokeTokens" type="button">清空已授权设备</button>
+              <span class="hint" id="mTokens" style="margin:0">已授权设备：0</span>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">USB 有线兜底（adb reverse）</div>
+            <div class="usb-cmd">
+              <code id="mUsbCmd">adb reverse tcp:18788 tcp:18788</code>
+              <button class="btn" id="btnCopyUsb" type="button">复制命令</button>
+            </div>
+            <div class="hint">手机开启 USB 调试并连接电脑后执行上面命令，在手机 App 的「USB 有线直连」中一键连接 <code>127.0.0.1:18788</code>。</div>
+            <div class="rows" style="margin-top:12px">
+              <div class="srow"><span class="k">手机连接状态</span><span class="v" id="mConn">—</span></div>
+              <div class="srow"><span class="k">已连手机</span><span class="v" id="mClient">—</span></div>
+              <div class="srow"><span class="k">延迟</span><span class="v tabnum" id="mRtt">—</span></div>
+              <div class="srow"><span class="k">当前 Agent 模板</span><span class="v" id="mActivePreset">—</span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:14px">
+          <div class="row" style="justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+            <div class="card-title" style="margin:0">12 套内置 Agent 预设模板</div>
+            <div class="row" style="gap:10px;align-items:center;flex-wrap:wrap">
+              <label class="switch"><input type="checkbox" id="mAutoFollow"><span>前景窗口自动跟随</span></label>
+              <button class="btn" id="btnResetPresets" type="button">恢复默认模板</button>
+            </div>
+          </div>
+          <div class="hint" style="margin-top:6px">手机已连接且未手动锁定模板时，PC 检测到前景窗口（进程名 / 标题）会自动推荐并同步切换对应模板；每套模板含 6 个上区动态动作 + 4 个下区固定动作。</div>
+          <div class="mobile-grid" id="presetGrid" style="margin-top:12px"></div>
+        </div>
+      </section>
+
+      <!-- ==================== 设置 ==================== -->
+      <section class="page" id="page-settings" hidden>
+        <div class="card">
+          <div class="card-title">遥控器</div>
+          <div class="field">
+            <label for="remote_addr">蓝牙地址</label>
+            <div class="row">
+              <input type="text" id="remote_addr" class="inline-input" placeholder="AA:BB:CC:DD:EE:FF" spellcheck="false">
+              <button class="btn primary" type="button" data-save>保存</button>
+            </div>
+            <div class="hint">形如 <code>47:54:51:4C:AE:A3</code>。保存后将自动热重连新遥控器，无需重启。</div>
+          </div>
+          <div class="field" style="margin-top:14px">
+            <label for="att_hid_handle">按键 ATT Handle（十六进制）</label>
+            <div class="row">
+              <input type="text" id="att_hid_handle" class="inline-input" placeholder="0x0029" value="0x0029" spellcheck="false">
+              <button class="btn primary" type="button" data-save>保存</button>
+            </div>
+            <div class="hint">Chromecast Remote 默认 <code>0x0029</code>；若更换其他遥控器固件导致按键句柄不同可在此调整，保存后热重启按键采集。</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">悬浮麦克风标志</div>
+          <label class="switch"><input type="checkbox" id="overlay"><span>显示悬浮麦克风标志</span></label>
+          <div class="hint">固定在屏幕底部居中（任务栏上方），不抢焦点、可点击穿透；不跟随鼠标或输入光标。关闭后不显示任何悬浮窗。</div>
+          <div class="row" style="margin-top:14px">
+            <button class="btn primary" type="button" data-save>保存</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">外观</div>
+          <p class="note">当前界面风格沿用原版控制台：Radix 灰阶 + DeepSeek 蓝，支持浅色 / 深色主题。选择保存在本机浏览器里。</p>
+        </div>
+
+        <div class="card">
+          <div class="card-title">关于</div>
+          <div class="rows">
+            <div class="srow"><span class="k">程序版本</span><span class="v tabnum" id="aboutVersion">—</span></div>
+            <div class="srow"><span class="k">控制台端口</span><span class="v tabnum" id="aboutPort">—</span></div>
+            <div class="srow"><span class="k">程序目录</span><span class="v tabnum" id="aboutExe">—</span></div>
+            <div class="srow"><span class="k">配置文件</span><span class="v tabnum" id="aboutCfg">—</span></div>
+            <div class="srow"><span class="k">日志文件</span><span class="v tabnum" id="aboutLog">—</span></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 日志 ==================== -->
+      <section class="page" id="page-log" hidden>
+        <div class="toolbar">
+          <label class="switch"><input type="checkbox" id="autoScroll" checked><span>自动滚动到最新</span></label>
+          <button class="btn" type="button" id="btnRefreshLog">立即刷新</button>
+          <button class="btn" type="button" id="btnOpenLog">用记事本打开日志文件</button>
+        </div>
+        <div class="log-box" id="logBox"><div class="log-empty">正在读取日志…</div></div>
+        <div class="hint">最多显示最近 300 行；完整日志写在程序目录的 <code>client.log</code>。</div>
+      </section>
+    </div>
+  </main>
+</div>
+<div class="toast-wrap" id="toasts"></div>
+
+<script>
+(function(){
+  'use strict';
+  var $ = function(s){ return document.querySelector(s); };
+  var $$ = function(s){ return Array.prototype.slice.call(document.querySelectorAll(s)); };
+
+  var S = null;
+  var dirty = false;
+  var syncSuppressUntil = 0;
+  var lastLogs = null;
+  var lastLogSeq = null;
+  var lastKeyTableSig = '';
+  var refreshing = false;
+  var networkDown = false;
+  var PAGE_TITLES = { status: '状态', voice: '语音', keys: '按键', mobile: '手机遥控', settings: '设置', log: '日志' };
+  var KEY_DEFS = [
+    ['up','方向 上'], ['down','方向 下'], ['left','方向 左'], ['right','方向 右'],
+    ['ok','OK 确认'], ['back','返回'], ['home','主页'],
+    ['volup','侧边 音量 +'], ['voldown','侧边 音量 -'], ['mute','静音'],
+    ['youtube','YouTube'], ['netflix','Netflix'], ['power','电源'], ['input','输入源']
+  ];
+  var PRESETS = {
+    web_ai: {
+      up:'SCROLL_UP', down:'SCROLL_DOWN', left:'CTRL+PAGEUP', right:'CTRL+PAGEDOWN',
+      ok:'ENTER', back:'ESC', home:'CTRL+T',
+      volup:'VOLUME_UP', voldown:'VOLUME_DOWN', mute:'VOLUME_MUTE',
+      youtube:'CTRL+R', netflix:'CTRL+Z', power:'F11', input:'ALT+TAB'
+    },
+    desktop: {
+      up:'UP', down:'DOWN', left:'LEFT', right:'RIGHT',
+      ok:'ENTER', back:'ESC', home:'WIN+D',
+      volup:'VOLUME_UP', voldown:'VOLUME_DOWN', mute:'VOLUME_MUTE',
+      youtube:'MEDIA_PLAY_PAUSE', netflix:'CTRL+W', power:'', input:'ALT+TAB'
+    },
+    coding: {
+      up:'SCROLL_UP', down:'SCROLL_DOWN', left:'CTRL+LBRACKET', right:'CTRL+RBRACKET',
+      ok:'ENTER', back:'ESC', home:'CTRL+N',
+      volup:'CTRL+EQUAL', voldown:'CTRL+MINUS', mute:'CTRL+B',
+      youtube:'ENTER', netflix:'ESC', power:'F11', input:'ALT+TAB'
+    }
+  };
+  var ACTION_LABELS = {
+    'SCROLL_UP': ['滚屏↑', '向上滚动页面（按住连续滚）'],
+    'SCROLL_DOWN': ['滚屏↓', '向下滚动页面（按住连续滚）'],
+    'CTRL+PAGEUP': ['上标签', '切换到上一个浏览器标签页'],
+    'CTRL+PAGEDOWN': ['下标签', '切换到下一个浏览器标签页'],
+    'ENTER': ['发送', '发送消息 / 确认提交'],
+    'ESC': ['停止', '停止生成 / 关闭弹窗 / 取消'],
+    'CTRL+T': ['新标签', '新建浏览器标签页'],
+    'CTRL+N': ['新对话', '新建对话 / 新窗口'],
+    'CTRL+R': ['刷新', '刷新当前网页'],
+    'CTRL+Z': ['撤销', '撤销上一步输入'],
+    'CTRL+W': ['关标签', '关闭当前标签页'],
+    'CTRL+B': ['侧边栏', '展开 / 收起侧边栏'],
+    'CTRL+EQUAL': ['放大', '增大网页/编辑器字号'],
+    'CTRL+MINUS': ['缩小', '减小网页/编辑器字号'],
+    'CTRL+LBRACKET': ['上一项', '切换到上一个任务/会话'],
+    'CTRL+RBRACKET': ['下一项', '切换到下一个任务/会话'],
+    'ALT+TAB': ['切窗口', '在 AGY / DSH / 应用窗口间切换'],
+    'WIN+D': ['桌面', '显示 / 隐藏桌面'],
+    'F11': ['全屏', '切换浏览器全屏模式'],
+    'VOLUME_UP': ['音量+', '调高系统音量'],
+    'VOLUME_DOWN': ['音量-', '调低系统音量'],
+    'VOLUME_MUTE': ['静音', '切换系统静音'],
+    'MEDIA_PLAY_PAUSE': ['播放', '媒体播放 / 暂停'],
+    'UP': ['上', '方向键 上'], 'DOWN': ['下', '方向键 下'],
+    'LEFT': ['左', '方向键 左'], 'RIGHT': ['右', '方向键 右']
+  };
+  function describeAction(spec){
+    var s = (spec || '').trim();
+    if (!s) return ['未映射', '留空（不触发动作）'];
+    if (/^text:/i.test(s)) {
+      var t = s.slice(5);
+      return ['字:' + t.slice(0,4), '直接输入文本「' + t + '」'];
+    }
+    var u = s.toUpperCase();
+    return ACTION_LABELS[u] || [s.slice(0,8), '发送快捷键 ' + u];
+  }
+  var keyMapState = Object.assign({}, PRESETS.web_ai);
+  var selectedKey = 'ok';
+
+  function keyTitle(id){
+    for (var i = 0; i < KEY_DEFS.length; i++) if (KEY_DEFS[i][0] === id) return KEY_DEFS[i][1];
+    return id;
+  }
+  function renderKeyVisuals(){
+    var activeKey = (S && S.active_key) ? S.active_key : '';
+    // 高频轮询路径：仅切换实体按键实时高亮，不触碰表格 DOM
+    $$('[data-rkey]').forEach(function(btn){
+      var id = btn.getAttribute('data-rkey');
+      btn.classList.toggle('active', activeKey === id);
+    });
+
+    var sigParts = [selectedKey];
+    for (var i = 0; i < KEY_DEFS.length; i++) {
+      var k = KEY_DEFS[i][0];
+      sigParts.push(k + '=' + (keyMapState[k] || ''));
+    }
+    var sig = sigParts.join('|');
+    if (sig === lastKeyTableSig) return;
+    lastKeyTableSig = sig;
+
+    $$('[data-rkey]').forEach(function(btn){
+      var id = btn.getAttribute('data-rkey');
+      btn.classList.toggle('selected', id === selectedKey);
+      var lab = btn.querySelector('[data-rlabel]');
+      if (lab) lab.textContent = describeAction(keyMapState[id])[0];
+    });
+    var et = el('editKeyTitle');
+    if (et) et.textContent = keyTitle(selectedKey);
+    var ei = el('editKeyInput');
+    if (ei && document.activeElement !== ei) ei.value = keyMapState[selectedKey] || '';
+
+    var tbody = el('keyGuideBody');
+    if (tbody) {
+      var rows = '<tr style="cursor:default"><td><b>🎤 语音键</b></td><td><code>按住说话</code></td><td>豆包实时语音识别上屏 + 松手二次润色</td></tr>';
+      KEY_DEFS.forEach(function(item){
+        var id = item[0], name = item[1];
+        var spec = (keyMapState[id] || '').trim();
+        var desc = describeAction(spec)[1];
+        var cls = id === selectedKey ? ' class="is-sel"' : '';
+        var code = spec ? ('<code>' + spec.replace(/</g,'&lt;') + '</code>') : '<span style="color:var(--muted-2)">未映射</span>';
+        rows += '<tr data-gkey="' + id + '"' + cls + '><td><b>' + name + '</b></td><td>' + code + '</td><td>' + desc.replace(/</g,'&lt;') + '</td></tr>';
+      });
+      tbody.innerHTML = rows;
+    }
+  }
+  // 一次性事件委托：避免每次渲染重新绑定行点击监听
+  var keyGuideBodyEl = document.getElementById('keyGuideBody');
+  if (keyGuideBodyEl) {
+    keyGuideBodyEl.addEventListener('click', function(e){
+      var tr = e.target && e.target.closest ? e.target.closest('tr[data-gkey]') : null;
+      if (tr) selectRemoteKey(tr.getAttribute('data-gkey'));
+    });
+  }
+  function selectRemoteKey(id){
+    selectedKey = id;
+    var ei = el('editKeyInput');
+    if (ei) ei.value = keyMapState[id] || '';
+    renderKeyVisuals();
+  }
+  $$('[data-rkey]').forEach(function(btn){
+    btn.addEventListener('click', function(){ selectRemoteKey(btn.getAttribute('data-rkey')); });
+  });
+  var editInp = document.getElementById('editKeyInput');
+  if (editInp) {
+    editInp.addEventListener('input', function(){
+      keyMapState[selectedKey] = editInp.value.trim();
+      dirty = true;
+      renderKeyVisuals();
+    });
+  }
+  $$('[data-fill]').forEach(function(btn){
+    btn.addEventListener('click', function(){
+      var val = btn.getAttribute('data-fill') || '';
+      keyMapState[selectedKey] = val;
+      if (editInp) editInp.value = val;
+      dirty = true;
+      renderKeyVisuals();
+    });
+  });
+  $$('[data-preset]').forEach(function(btn){
+    btn.addEventListener('click', function(){
+      var p = PRESETS[btn.getAttribute('data-preset')];
+      if (!p) return;
+      keyMapState = Object.assign({}, p);
+      dirty = true;
+      renderKeyVisuals();
+      toast('已套用预设，点击「保存按键映射」生效');
+    });
+  });
+
+  /* ---------- 主题 ---------- */
+  function applyTheme(theme){
+    document.documentElement.setAttribute('data-theme', theme);
+    $('#themeBtn').textContent = theme === 'dark' ? '☀' : '☾';
+    $('#themeBtn').title = theme === 'dark' ? '切换到浅色主题' : '切换到深色主题';
+  }
+  function initTheme(){
+    var saved = null;
+    try { saved = localStorage.getItem('vm-theme'); } catch(e) {}
+    if (saved !== 'light' && saved !== 'dark') {
+      saved = (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
+    }
+    applyTheme(saved);
+  }
+  $('#themeBtn').addEventListener('click', function(){
+    var cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+    var next = cur === 'dark' ? 'light' : 'dark';
+    try { localStorage.setItem('vm-theme', next); } catch(e) {}
+    applyTheme(next);
+  });
+
+  /* ---------- 提示 ---------- */
+  function toast(msg, bad){
+    var el = document.createElement('div');
+    el.className = 'toast' + (bad ? ' bad' : '');
+    el.textContent = msg;
+    $('#toasts').appendChild(el);
+    setTimeout(function(){ if (el.parentNode) el.parentNode.removeChild(el); }, 3200);
+  }
+
+  /* ---------- 请求 ---------- */
+  function api(path, opts){
+    opts = opts || {};
+    if (opts.body && !opts.headers) opts.headers = { 'Content-Type': 'application/json' };
+    return fetch(path, opts).then(function(res){
+      return res.json().catch(function(){ return null; }).then(function(data){
+        if (!res.ok) throw new Error((data && data.error) || ('请求失败：HTTP ' + res.status));
+        return data;
+      });
+    });
+  }
+
+  /* ---------- 导航 ---------- */
+  function showPage(page){
+    $$('.page').forEach(function(el){ el.hidden = el.id !== ('page-' + page); });
+    $$('.nav-item').forEach(function(btn){ btn.classList.toggle('active', btn.getAttribute('data-page') === page); });
+    $('#pageTitle').textContent = PAGE_TITLES[page] || page;
+    try { localStorage.setItem('vm-page', page); } catch(e) {}
+  }
+  $$('.nav-item').forEach(function(btn){
+    btn.addEventListener('click', function(){ showPage(btn.getAttribute('data-page')); });
+  });
+
+  /* ---------- 表单 ---------- */
+  var CONFIG_IDS = ['remote_addr','att_hid_handle','streaming','organize','space_cn_en_nb','space_newline','context_history','builtin_hotwords','hotwords','app_name','gain','agc','overlay','keys_enabled'];
+  function el(id){ return document.getElementById(id); }
+  function formatAttHandle(v){
+    var n = Number(v);
+    if (!isFinite(n) || n <= 0 || n > 0xFFFF) n = 0x0029;
+    return '0x' + Math.floor(n).toString(16).toUpperCase().padStart(4, '0');
+  }
+  function parseAttHandleInput(raw){
+    var s = (raw || '').trim();
+    if (!s) return 0x0029;
+    var m = s.match(/^(?:0x)?([0-9a-fA-F]{1,4})$/i);
+    if (!m) return null;
+    var n = parseInt(m[1], 16);
+    if (!isFinite(n) || n < 1 || n > 0xFFFF) return null;
+    return n;
+  }
+  function syncGainState(){
+    var gainEl = el('gain');
+    var agcEl = el('agc');
+    var valEl = el('gainVal');
+    if (!gainEl || !agcEl || !valEl) return;
+    var agcOn = !!agcEl.checked;
+    gainEl.disabled = agcOn;
+    var base = Number(gainEl.value).toFixed(1) + '×';
+    valEl.textContent = agcOn ? (base + '（由 AGC 自动接管）') : base;
+  }
+  function collectConfig(){
+    var attInput = el('att_hid_handle');
+    var attHandle = parseAttHandleInput(attInput ? attInput.value : '0x0029');
+    if (attHandle === null) {
+      toast('按键 ATT Handle 格式无效（请输入 0x0001 ~ 0xFFFF 之间的十六进制数）', true);
+      return null;
+    }
+    var gain = parseFloat(el('gain').value);
+    if (!isFinite(gain)) gain = 4;
+    var key_map = {};
+    KEY_DEFS.forEach(function(item){
+      key_map[item[0]] = (keyMapState[item[0]] || '').trim();
+    });
+    var baseCfg = (S && S.config) || {};
+    return {
+      remote_addr: el('remote_addr').value.trim(),
+      att_hid_handle: attHandle,
+      streaming: el('streaming').checked,
+      organize: el('organize').checked,
+      space_cn_en_nb: el('space_cn_en_nb').checked,
+      space_newline: el('space_newline').checked,
+      context_history: el('context_history').checked,
+      builtin_hotwords: el('builtin_hotwords').checked,
+      hotwords: (el('hotwords').value || '').split(/[,，\n\r;；]+/).map(function(s){ return s.trim(); }).filter(Boolean),
+      app_name: el('app_name').value.trim() || 'com.android.chrome',
+      gain: gain,
+      agc: el('agc').checked,
+      overlay: el('overlay').checked,
+      keys_enabled: el('keys_enabled').checked,
+      key_map: key_map,
+      // 保留手机遥控服务端字段，避免保存其他页面设置时丢失配对码 / Token
+      mobile_enabled: baseCfg.mobile_enabled !== false,
+      mobile_port: baseCfg.mobile_port || 18788,
+      mobile_pin: baseCfg.mobile_pin || '',
+      mobile_tokens: Array.isArray(baseCfg.mobile_tokens) ? baseCfg.mobile_tokens : [],
+      auto_follow_preset: baseCfg.auto_follow_preset !== false,
+      active_preset: baseCfg.active_preset || 'cursor'
+    };
+  }
+  function syncForm(){
+    if (!S || dirty || Date.now() < syncSuppressUntil) return;
+    var c = S.config || {};
+    el('remote_addr').value = c.remote_addr || '';
+    if (el('att_hid_handle')) el('att_hid_handle').value = formatAttHandle(c.att_hid_handle);
+    el('streaming').checked = !!c.streaming;
+    el('organize').checked = !!c.organize;
+    el('space_cn_en_nb').checked = !!c.space_cn_en_nb;
+    el('space_newline').checked = !!c.space_newline;
+    el('context_history').checked = c.context_history !== false;
+    el('builtin_hotwords').checked = c.builtin_hotwords !== false;
+    el('hotwords').value = Array.isArray(c.hotwords) ? c.hotwords.join(', ') : '';
+    el('app_name').value = c.app_name || '';
+    el('gain').value = isFinite(c.gain) ? c.gain : 4;
+    el('agc').checked = !!c.agc;
+    syncGainState();
+    el('overlay').checked = !!c.overlay;
+    el('keys_enabled').checked = c.keys_enabled !== false;
+    var km = c.key_map || {};
+    KEY_DEFS.forEach(function(item){
+      keyMapState[item[0]] = (km[item[0]] != null) ? km[item[0]] : '';
+    });
+    renderKeyVisuals();
+  }
+  CONFIG_IDS.forEach(function(id){
+    var node = el(id);
+    if (!node) return;
+    node.addEventListener('input', function(){
+      dirty = true;
+      if (id === 'gain') syncGainState();
+    });
+    node.addEventListener('change', function(){
+      dirty = true;
+      if (id === 'agc') syncGainState();
+    });
+  });
+  function saveConfig(){
+    var cfg = collectConfig();
+    if (!cfg) return;
+    api('/api/config', { method: 'POST', body: JSON.stringify(cfg) }).then(function(){
+      dirty = false;
+      if (S) S.config = cfg;
+      syncSuppressUntil = Date.now() + 900;
+      toast('配置已保存');
+      setTimeout(refresh, 250);
+    }).catch(function(e){ toast(e.message, true); });
+  }
+  $$('[data-save]').forEach(function(btn){
+    btn.addEventListener('click', saveConfig);
+  });
+
+  /* ---------- 手机遥控页 ---------- */
+  var mobileInfo = null;
+  var mobilePresetSig = '';
+  function renderMobile(M){
+    if (!M) return;
+    mobileInfo = M;
+    el('mPort').textContent = String(M.port || 18788);
+    var addrs = el('mAddrs');
+    addrs.innerHTML = '';
+    var ips = Array.isArray(M.addrs) ? M.addrs.filter(Boolean) : [];
+    if (!ips.length) {
+      var none = document.createElement('span');
+      none.className = 'hint';
+      none.style.margin = '0';
+      none.textContent = '未检测到局域网地址（可改用 USB 有线模式）';
+      addrs.appendChild(none);
+    } else {
+      ips.forEach(function(ip){
+        var chip = document.createElement('span');
+        chip.className = 'ip-chip';
+        chip.textContent = ip + ':' + (M.port || 18788);
+        addrs.appendChild(chip);
+      });
+    }
+    el('mPin').textContent = M.pin || '------';
+    el('mTokens').textContent = '已授权设备：' + (M.tokens_count || 0);
+    el('mUsbCmd').textContent = M.usb_command || 'adb reverse tcp:18788 tcp:18788';
+
+    var conn = el('mConn');
+    conn.innerHTML = '';
+    var dot = document.createElement('span');
+    dot.className = 'dot ' + (M.connected ? 'ok' : (M.enabled === false ? 'bad' : ''));
+    conn.appendChild(dot);
+    conn.appendChild(document.createTextNode(
+      M.enabled === false ? '服务已禁用（mobile_enabled=false）' :
+      (M.connected ? '已连接' : '等待手机连接')
+    ));
+    el('mClient').textContent = M.connected ? (M.client_name || 'Android') : '—';
+    el('mRtt').textContent = (M.rtt_ms != null) ? (M.rtt_ms + ' ms') : '—';
+    var presets = Array.isArray(M.presets) ? M.presets : [];
+    var activeName = M.active_preset || '';
+    presets.forEach(function(p){ if (p.id === M.active_preset) activeName = p.name + '（' + p.id + '）'; });
+    el('mActivePreset').textContent = activeName || '—';
+    if (document.activeElement !== el('mAutoFollow')) el('mAutoFollow').checked = !!M.auto_follow;
+
+    var grid = el('presetGrid');
+    var sig = (M.active_preset || '') + '|' + presets.map(function(p){
+      return p.id + ':' + p.name + ':' + (p.context_actions ? p.context_actions.length : 0);
+    }).join(';');
+    if (sig === mobilePresetSig) return;
+    mobilePresetSig = sig;
+    grid.innerHTML = '';
+    presets.forEach(function(p){
+      var card = document.createElement('button');
+      card.type = 'button';
+      card.className = 'preset-card' + (p.id === M.active_preset ? ' active' : '');
+      card.setAttribute('data-preset-id', p.id);
+      var name = document.createElement('div');
+      name.className = 'pname';
+      name.textContent = p.name || p.id;
+      var desc = document.createElement('div');
+      desc.className = 'pdesc';
+      desc.textContent = p.description || '';
+      var meta = document.createElement('div');
+      meta.className = 'pmeta';
+      meta.textContent = (p.context_actions ? p.context_actions.length : 0) + ' 个动态动作 · ' + p.id;
+      card.appendChild(name);
+      card.appendChild(desc);
+      card.appendChild(meta);
+      card.addEventListener('click', function(){
+        selectMobilePreset(p.id, p.name || p.id);
+      });
+      grid.appendChild(card);
+    });
+  }
+  function refreshMobile(){
+    return api('/api/mobile/info').then(function(M){
+      renderMobile(M);
+    }).catch(function(){});
+  }
+  function selectMobilePreset(id, name){
+    api('/api/presets/select', { method: 'POST', body: JSON.stringify({ preset_id: id }) }).then(function(){
+      toast('已切换到模板：' + name);
+      refreshMobile();
+      refresh();
+    }).catch(function(e){ toast(e.message, true); });
+  }
+  el('btnRefreshPin').addEventListener('click', function(){
+    api('/api/mobile/refresh_pin', { method: 'POST', body: '' }).then(function(r){
+      toast('配对码已刷新：' + (r && r.pin ? r.pin : ''));
+      refreshMobile();
+      refresh();
+    }).catch(function(e){ toast(e.message, true); });
+  });
+  el('btnRevokeTokens').addEventListener('click', function(){
+    api('/api/mobile/revoke_tokens', { method: 'POST', body: '' }).then(function(){
+      toast('已清空已授权设备并断开当前手机');
+      refreshMobile();
+      refresh();
+    }).catch(function(e){ toast(e.message, true); });
+  });
+  el('btnCopyUsb').addEventListener('click', function(){
+    var text = el('mUsbCmd').textContent || 'adb reverse tcp:18788 tcp:18788';
+    var done = function(){ toast('已复制：' + text); };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(function(){ fallbackCopy(text); done(); });
+    } else {
+      fallbackCopy(text);
+      done();
+    }
+  });
+  function fallbackCopy(text){
+    try {
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    } catch(e) {}
+  }
+  el('mAutoFollow').addEventListener('change', function(){
+    var cfg = JSON.parse(JSON.stringify((S && S.config) || (mobileInfo && mobileInfo.config) || {}));
+    cfg.auto_follow_preset = el('mAutoFollow').checked;
+    api('/api/config', { method: 'POST', body: JSON.stringify(cfg) }).then(function(){
+      toast('前景窗口自动跟随已' + (cfg.auto_follow_preset ? '开启' : '关闭'));
+      refreshMobile();
+      refresh();
+    }).catch(function(e){ toast(e.message, true); });
+  });
+  el('btnResetPresets').addEventListener('click', function(){
+    api('/api/presets/reset', { method: 'POST', body: '' }).then(function(){
+      toast('已恢复内置 12 套默认模板');
+      mobilePresetSig = '';
+      refreshMobile();
+      refresh();
+    }).catch(function(e){ toast(e.message, true); });
+  });
+  setInterval(function(){
+    var page = document.getElementById('page-mobile');
+    if (page && !page.hidden && !document.hidden) refreshMobile();
+  }, 1000);
+
+  /* ---------- 渲染 ---------- */
+  function fmtDuration(sec){
+    sec = Math.max(0, Math.floor(sec));
+    var h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+    function p(n){ return (n < 10 ? '0' : '') + n; }
+    return h > 0 ? (h + ':' + p(m) + ':' + p(s)) : (p(m) + ':' + p(s));
+  }
+  function phaseInfo(phase){
+    if (phase === 'listening') {
+      return {
+        pill: '聆听中', cls: 'ok', text: '正在聆听…',
+        meta: S.partial ? ('实时识别：' + S.partial) : '按住语音键说话，松手结束',
+        row: '聆听中'
+      };
+    }
+    if (phase === 'polishing') {
+      return {
+        pill: '润色中', cls: 'warn', text: '正在校验 / 二次纠错…',
+        meta: S.partial ? ('已识别：' + S.partial) : '松手后等待豆包返回最终文本',
+        row: '润色中（等待结果）'
+      };
+    }
+    if (phase === 'error') {
+      return {
+        pill: '出错了', cls: 'bad', text: S.last_error || '识别失败',
+        meta: '稍后自动恢复待命', row: '错误提示（约 1.5 秒后消失）'
+      };
+    }
+    return {
+      pill: '待命', cls: '', text: '等待语音输入',
+      meta: S.connected ? '遥控器已连接 · 按住语音键说话' : '遥控器尚未连接…',
+      row: '待命'
+    };
+  }
+
+  function render(){
+    var phase = S.phase || 'idle';
+    var info = phaseInfo(phase);
+
+    /* 顶部信号 */
+    var sig = $('#signal');
+    sig.classList.toggle('on', !!S.connected);
+    sig.classList.toggle('off', !S.connected);
+    $('#sigText').textContent = S.connected ? '遥控器已连接' : (networkDown ? '与控制台断开' : '等待遥控器信号');
+
+    /* 侧边栏连接状态 */
+    var sc = $('#sideConn');
+    sc.classList.toggle('on', !!S.connected);
+    sc.classList.toggle('off', !S.connected);
+    $('#sideConnText').textContent = S.connected ? '遥控器已连接' : '未连接';
+
+    /* 主状态卡 */
+    var pill = $('#heroPill');
+    pill.textContent = info.pill;
+    pill.className = 'pill' + (info.cls ? ' ' + info.cls : '');
+    $('#heroText').textContent = info.text;
+    var elapsed = S.started_at ? (Date.now() / 1000 - S.started_at) : 0;
+    $('#heroMeta').textContent = info.meta + ' · 已运行 ' + fmtDuration(Math.max(0, Math.floor(elapsed)));
+    $('#btnCancel').disabled = !(phase === 'listening' || phase === 'polishing');
+
+    /* 状态行 */
+    var conn = $('#rConn');
+    conn.innerHTML = '';
+    var dot = document.createElement('span');
+    dot.className = 'dot ' + (S.connected ? 'ok' : 'bad');
+    conn.appendChild(dot);
+    conn.appendChild(document.createTextNode(S.connected ? '已连接' : (S.remote_msg ? '未连接：' + S.remote_msg : '未连接')));
+
+    var rk = $('#rKeys');
+    if (rk) {
+      rk.innerHTML = '';
+      var kdot = document.createElement('span');
+      kdot.className = 'dot ' + (S.keys_ready ? 'ok' : 'warn');
+      rk.appendChild(kdot);
+      var ktxt = S.keys_ready ? ('就绪（' + (S.keys_msg || 'USBPcap') + '）') : (S.keys_msg || '未就绪');
+      if (S.last_key) ktxt += ' · 最近：' + S.last_key;
+      rk.appendChild(document.createTextNode(ktxt));
+    }
+    $('#rAddr').textContent = (S.config && S.config.remote_addr) ? S.config.remote_addr : '未设置';
+    $('#rPhase').textContent = info.row;
+    $('#rOverlay').textContent = (S.config && S.config.overlay) ? '显示 · 屏幕底部居中' : '已关闭';
+    $('#rVersion').textContent = 'v' + (S.version || '—');
+    $('#rPort').textContent = String(S.port || '—');
+
+    /* 最近识别 */
+    var lt = $('#lastText');
+    if (S.last_text) {
+      lt.textContent = S.last_text;
+      lt.classList.remove('empty');
+    } else {
+      lt.textContent = '还没有识别结果';
+      lt.classList.add('empty');
+    }
+    var le = $('#lastError');
+    if (S.last_error) {
+      le.hidden = false;
+      le.textContent = S.last_error;
+    } else {
+      le.hidden = true;
+      le.textContent = '';
+    }
+
+    /* 关于 */
+    $('#aboutVersion').textContent = 'v' + (S.version || '—');
+    $('#aboutPort').textContent = 'http://127.0.0.1:' + (S.port || '—');
+    $('#aboutExe').textContent = S.exe_dir || '—';
+    $('#aboutCfg').textContent = S.config_path || '—';
+    $('#aboutLog').textContent = S.log_path || '—';
+
+    syncForm();
+    renderKeyVisuals();
+    if (!S.logs_unchanged) {
+      renderLogs();
+    }
+    var mobilePage = document.getElementById('page-mobile');
+    if (mobilePage && !mobilePage.hidden) refreshMobile();
+  }
+
+  function renderLogs(){
+    var box = $('#logBox');
+    var lines = S.logs || [];
+    var sig = lines.join('\n');
+    if (sig !== lastLogs) {
+      lastLogs = sig;
+      if (!lines.length) {
+        box.innerHTML = '<div class="log-empty">（暂无日志）</div>';
+      } else {
+        var frag = document.createDocumentFragment();
+        lines.forEach(function(line){
+          var div = document.createElement('div');
+          div.className = 'log-line';
+          div.textContent = line;
+          frag.appendChild(div);
+        });
+        box.innerHTML = '';
+        box.appendChild(frag);
+      }
+    }
+    if ($('#autoScroll').checked) {
+      box.scrollTop = box.scrollHeight;
+    }
+  }
+
+  /* ---------- 轮询 ---------- */
+  function refresh(){
+    if (refreshing) return Promise.resolve();
+    refreshing = true;
+    var url = (lastLogSeq !== null) ? ('/api/state?log_seq=' + lastLogSeq) : '/api/state';
+    return api(url).then(function(data){
+      if (!data) return;
+      networkDown = false;
+      if (typeof data.log_seq === 'number') lastLogSeq = data.log_seq;
+      S = data;
+      render();
+    }).catch(function(e){
+      if (!networkDown) {
+        networkDown = true;
+        toast('与控制台通信失败：' + e.message, true);
+      }
+      var sig = $('#signal');
+      sig.classList.remove('on');
+      sig.classList.add('off');
+      $('#sigText').textContent = '与控制台断开';
+    }).finally(function(){
+      refreshing = false;
+    });
+  }
+
+  /* ---------- 按钮 ---------- */
+  $('#btnCancel').addEventListener('click', function(){
+    api('/api/action', { method: 'POST', body: JSON.stringify({ action: 'cancel' }) }).then(function(){
+      toast('已发送：强制结束聆听');
+      setTimeout(refresh, 150);
+    }).catch(function(e){ toast(e.message, true); });
+  });
+  $('#btnRefresh').addEventListener('click', function(){ refresh(); toast('已刷新'); });
+  $('#btnRefreshLog').addEventListener('click', function(){ lastLogSeq = null; lastLogs = null; refresh(); });
+  $('#btnOpenLog').addEventListener('click', function(){
+    api('/api/action', { method: 'POST', body: JSON.stringify({ action: 'open_log' }) }).then(function(){
+      toast('已用记事本打开日志');
+    }).catch(function(e){ toast(e.message, true); });
+  });
+
+  /* ---------- 启动 ---------- */
+  initTheme();
+  var savedPage = 'status';
+  try { savedPage = localStorage.getItem('vm-page') || 'status'; } catch(e) {}
+  try {
+    var qp = new URLSearchParams(location.search).get('page');
+    if (qp && PAGE_TITLES[qp]) savedPage = qp;
+  } catch(e) {}
+  if (!PAGE_TITLES[savedPage]) savedPage = 'status';
+  showPage(savedPage);
+  refresh();
+  if (savedPage === 'mobile') refreshMobile();
+  setInterval(function(){ if (!document.hidden) refresh(); }, 800);
+})();
+</script>
+</body>
+</html>
