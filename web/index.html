@@ -435,6 +435,15 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
           <div class="hint">松手后调用豆包「智能文字整理」；失败时沿用 ASR 原文。</div>
           <div class="switch-row" style="margin-top:12px"><label class="switch"><input type="checkbox" id="space_cn_en_nb"><span>中英数字之间补空格</span></label></div>
           <div class="switch-row"><label class="switch"><input type="checkbox" id="space_newline"><span>换行处补空格</span></label></div>
+          <div class="switch-row" style="margin-top:12px"><label class="switch"><input type="checkbox" id="context_history"><span>历史上下文（自动带入最近 20 句语境）</span></label></div>
+          <div class="hint">复刻豆包输入法实时上下文，显著提升短句与专有名词识别率。</div>
+          <div class="switch-row" style="margin-top:12px"><label class="switch"><input type="checkbox" id="builtin_hotwords"><span>内置高频开发 / AI 热词（token、API、PR 等）</span></label></div>
+          <div class="hint">与豆包云端动态热词（brand_words）叠加生效。</div>
+          <div class="field" style="margin-top:14px">
+            <label for="hotwords">自定义热词（逗号或换行分隔）</label>
+            <textarea id="hotwords" rows="3" spellcheck="false" style="width:100%;padding:9px 11px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font:inherit;resize:vertical" placeholder="例如：token, 雅雅宝贝, 飞牛, Lucky"></textarea>
+            <div class="hint">同时注入 <code>extra.context.hotwords</code> 与 <code>extra.asr_params.brand_words</code>，最多 200 个。</div>
+          </div>
           <div class="field" style="margin-top:14px">
             <label for="app_name">ASR 场景 app_name</label>
             <input type="text" id="app_name" spellcheck="false" placeholder="com.android.chrome">
@@ -863,7 +872,7 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
   });
 
   /* ---------- 表单 ---------- */
-  var CONFIG_IDS = ['remote_addr','att_hid_handle','streaming','organize','space_cn_en_nb','space_newline','app_name','gain','agc','overlay','keys_enabled'];
+  var CONFIG_IDS = ['remote_addr','att_hid_handle','streaming','organize','space_cn_en_nb','space_newline','context_history','builtin_hotwords','hotwords','app_name','gain','agc','overlay','keys_enabled'];
   function el(id){ return document.getElementById(id); }
   function formatAttHandle(v){
     var n = Number(v);
@@ -909,6 +918,9 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
       organize: el('organize').checked,
       space_cn_en_nb: el('space_cn_en_nb').checked,
       space_newline: el('space_newline').checked,
+      context_history: el('context_history').checked,
+      builtin_hotwords: el('builtin_hotwords').checked,
+      hotwords: (el('hotwords').value || '').split(/[,，\n\r;；]+/).map(function(s){ return s.trim(); }).filter(Boolean),
       app_name: el('app_name').value.trim() || 'com.android.chrome',
       gain: gain,
       agc: el('agc').checked,
@@ -926,6 +938,9 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
     el('organize').checked = !!c.organize;
     el('space_cn_en_nb').checked = !!c.space_cn_en_nb;
     el('space_newline').checked = !!c.space_newline;
+    el('context_history').checked = c.context_history !== false;
+    el('builtin_hotwords').checked = c.builtin_hotwords !== false;
+    el('hotwords').value = Array.isArray(c.hotwords) ? c.hotwords.join(', ') : '';
     el('app_name').value = c.app_name || '';
     el('gain').value = isFinite(c.gain) ? c.gain : 4;
     el('agc').checked = !!c.agc;

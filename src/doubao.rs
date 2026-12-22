@@ -71,8 +71,18 @@ const DDC_MODE_LIGHT: i64 = 1;
 const END_SMOOTH_WINDOW_MS: i64 = 800;
 const SHOW_PUNC_TYPE_ALL: i64 = 4;
 
+/// 内置高频开发/AI/系统热词（补齐云端 `settings/v3` `brand_words` 里未覆盖的常用词）
+pub const DEFAULT_BUILTIN_HOTWORDS: &[&str] = &[
+    "token", "tokens", "API", "PR", "Git", "GitHub", "commit", "branch", "merge", "diff",
+    "rebase", "stash", "log", "bug", "debug", "Rust", "Cargo", "Python", "Node", "TypeScript",
+    "Docker", "SSH", "NAS", "JSON", "YAML", "HTTP", "HTTPS", "WebSocket", "URL", "CLI", "GUI",
+    "UI", "UX", "SDK", "LLM", "Prompt", "Agent", "Skill", "Model", "Context", "Cache", "GPU",
+    "CPU", "BLE", "WAV", "PCM", "Opus", "ASR", "TTS", "VAD", "AGC", "README", "Antigravity",
+    "VibeMote",
+];
+
 // ============================================================ 小工具
-fn now_ms() -> i64 {
+pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -107,6 +117,120 @@ fn new_uuid() -> String {
 fn new_openudid() -> String {
     let s = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     s.chars().take(32).collect()
+}
+
+fn b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// 合并云端 `settings/v3` 的 `asr_params` 与本地热词（去重追加到 `brand_words`）。
+fn merge_asr_params(cloud_asr_params: &str, hotwords: &[String]) -> String {
+    if hotwords.is_empty() {
+        return cloud_asr_params.to_string();
+    }
+    let mut obj = serde_json::from_str::<Value>(cloud_asr_params)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let mut words: Vec<String> = obj
+        .get("brand_words")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut seen: std::collections::HashSet<String> =
+        words.iter().map(|w| w.to_ascii_lowercase()).collect();
+    for hw in hotwords {
+        let t = hw.trim();
+        if !t.is_empty() && seen.insert(t.to_ascii_lowercase()) {
+            words.push(t.to_string());
+        }
+    }
+    obj.insert("brand_words".into(), json!(words));
+    if !obj.contains_key("enable_global_tracking") {
+        obj.insert("enable_global_tracking".into(), json!(true));
+    }
+    Value::Object(obj).to_string()
+}
+
+/// 按豆包输入法 `AsrContext` / `AsrContextBuilder` 协议构造 `extra.context`（Base64 JSON）。
+fn build_context_b64(app_name: &str, history: &[ChatTurn], hotwords: &[String]) -> Option<String> {
+    if history.is_empty() && hotwords.is_empty() {
+        return None;
+    }
+    let mut root = serde_json::Map::new();
+    if !history.is_empty() {
+        // 与 Android AsrManager.java 一致：最新一条在前（倒序）
+        let chat: Vec<Value> = history
+            .iter()
+            .rev()
+            .take(20)
+            .map(|turn| {
+                let data_str = json!({
+                    "cursor_position": turn.text.chars().count(),
+                    "text": turn.text,
+                })
+                .to_string();
+                json!({
+                    "type": "asr_input",
+                    "data": data_str,
+                    "time": turn.time_ms.to_string(),
+                    "app_apk_name": app_name,
+                })
+            })
+            .collect();
+        root.insert("chat".into(), Value::Array(chat));
+    }
+    if !hotwords.is_empty() {
+        let hws: Vec<Value> = hotwords
+            .iter()
+            .filter(|w| !w.trim().is_empty())
+            .take(200)
+            .map(|w| {
+                json!({
+                    "word": w.trim(),
+                    "class": "user",
+                    "frequency": 100,
+                })
+            })
+            .collect();
+        if !hws.is_empty() {
+            root.insert("hotwords".into(), Value::Array(hws));
+        }
+    }
+    root.insert(
+        "ime_info".into(),
+        json!({
+            "app_apk_name": app_name,
+            "input_type": "text",
+        }),
+    );
+    root.insert("loc_info".into(), json!({ "ip": "" }));
+    let json_str = Value::Object(root).to_string();
+    Some(b64_encode(json_str.as_bytes()))
 }
 
 fn id_string(v: Option<&Value>) -> Option<String> {
@@ -859,12 +983,22 @@ impl RecvState {
 }
 
 // ============================================================ 客户端
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatTurn {
+    pub text: String,
+    pub time_ms: i64,
+}
+
 #[derive(Clone, Debug)]
 pub struct StreamOptions {
     pub organize: bool,
     pub space_cn_en_nb: bool,
     pub space_newline: bool,
     pub app_name: String,
+    /// 最近识别历史（用于 `extra.context.chat` 上下文）
+    pub chat_history: Vec<ChatTurn>,
+    /// 本次会话生效的热词列表（内置 + 自定义，已合并去重）
+    pub hotwords: Vec<String>,
     pub timeout: Duration,
     pub connect_timeout: Duration,
 }
@@ -876,6 +1010,8 @@ impl Default for StreamOptions {
             space_cn_en_nb: false,
             space_newline: false,
             app_name: SESSION_APP_NAME.to_string(),
+            chat_history: Vec::new(),
+            hotwords: Vec::new(),
             timeout: Duration::from_secs(130),
             connect_timeout: Duration::from_secs(12),
         }
@@ -1339,8 +1475,16 @@ impl StreamSession {
         extra.insert("ddc_mode".into(), json!(DDC_MODE_LIGHT));
         extra.insert("s2a_send_enable".into(), json!(false));
         extra.insert("input_mode".into(), json!("tool"));
-        if !creds.asr_params.is_empty() {
-            extra.insert("asr_params".into(), json!(creds.asr_params));
+        let merged_asr_params = merge_asr_params(&creds.asr_params, &self.opts.hotwords);
+        if !merged_asr_params.is_empty() {
+            extra.insert("asr_params".into(), json!(merged_asr_params));
+        }
+        if let Some(ctx_b64) = build_context_b64(
+            &self.opts.app_name,
+            &self.opts.chat_history,
+            &self.opts.hotwords,
+        ) {
+            extra.insert("context".into(), json!(ctx_b64));
         }
         if self.opts.organize {
             extra.insert("deep_text_format".into(), json!(true));
@@ -1886,5 +2030,33 @@ mod tests {
         let tr = st.into_transcribed();
         assert_eq!(tr.raw, "嗯那个明天八点开会");
         assert_eq!(tr.inline_organized.as_deref(), Some("明天八点开会。"));
+    }
+
+    #[test]
+    fn merge_asr_params_and_context_b64_work() {
+        let merged = merge_asr_params(
+            r#"{"brand_words":["GPT","Claude"],"enable_global_tracking":true}"#,
+            &["token".into(), "gpt".into(), "VibeMote".into()],
+        );
+        let v: Value = serde_json::from_str(&merged).unwrap();
+        let bw: Vec<&str> = v["brand_words"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x.as_str())
+            .collect();
+        assert_eq!(bw, vec!["GPT", "Claude", "token", "VibeMote"]);
+
+        let b64 = build_context_b64(
+            "com.android.chrome",
+            &[ChatTurn {
+                text: "节省token提升效率".into(),
+                time_ms: 1700000000000,
+            }],
+            &["token".into()],
+        )
+        .unwrap();
+        assert!(!b64.is_empty());
+        assert_eq!(b64_encode(b"hello"), "aGVsbG8=");
     }
 }

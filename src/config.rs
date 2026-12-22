@@ -69,6 +69,15 @@ pub struct Config {
     pub agc: bool,
     /// 显示悬浮麦克风标志
     pub overlay: bool,
+    /// 将最近 20 条识别结果作为 `extra.context.chat` 上下文传给豆包 ASR
+    #[serde(default = "default_true")]
+    pub context_history: bool,
+    /// 启用内置高频开发/AI 热词表（与云端 `settings/v3` 的 `brand_words` 叠加）
+    #[serde(default = "default_true")]
+    pub builtin_hotwords: bool,
+    /// 用户自定义热词（注入 `extra.context.hotwords` 与 `extra.asr_params.brand_words`）
+    #[serde(default)]
+    pub hotwords: Vec<String>,
     /// 通过 USBPcap 接管遥控器普通按键
     #[serde(default = "default_true")]
     pub keys_enabled: bool,
@@ -95,6 +104,9 @@ impl Default for Config {
             gain: 4.0,
             agc: true,
             overlay: true,
+            context_history: true,
+            builtin_hotwords: true,
+            hotwords: Vec::new(),
             keys_enabled: true,
             key_map: crate::keys::default_key_map(),
             att_hid_handle: default_att_hid_handle(),
@@ -152,6 +164,15 @@ impl Config {
         cfg.space_cn_en_nb = b("space_cn_en_nb", cfg.space_cn_en_nb);
         cfg.space_newline = b("space_newline", cfg.space_newline);
         cfg.overlay = b("overlay", cfg.overlay);
+        cfg.context_history = b("context_history", cfg.context_history);
+        cfg.builtin_hotwords = b("builtin_hotwords", cfg.builtin_hotwords);
+        if let Some(arr) = v.get("hotwords").and_then(|x| x.as_array()) {
+            cfg.hotwords = arr
+                .iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
         cfg.agc = b("agc", cfg.agc);
         cfg.keys_enabled = b("keys_enabled", cfg.keys_enabled);
         if let Some(km) = v.get("key_map").and_then(|x| x.as_object()) {
@@ -230,6 +251,15 @@ impl Config {
         if self.att_hid_handle == 0 {
             self.att_hid_handle = default_att_hid_handle();
         }
+        let mut seen_hw = std::collections::HashSet::new();
+        self.hotwords = self
+            .hotwords
+            .iter()
+            .flat_map(|s| s.split(&[',', '，', '\n', '\r', ';', '；'][..]))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && seen_hw.insert(s.to_ascii_lowercase()))
+            .take(200)
+            .collect();
         self.key_map = self
             .key_map
             .iter()
