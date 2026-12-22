@@ -13,7 +13,8 @@ use jni::sys::{jboolean, jbyteArray, jfloat, jint, jstring};
 use jni::{JNIEnv, JavaVM};
 
 use vibemote_core::hid::{
-    encode_macro_steps, encode_scroll, HID_REPORT_DESCRIPTOR,
+    encode_macro_steps, encode_mouse_button, encode_mouse_click, encode_mouse_move,
+    encode_scroll, HID_REPORT_DESCRIPTOR,
 };
 use vibemote_core::presets::{builtin_presets, ActionButton, MacroStep};
 use vibemote_core::protocol::ClientMsg;
@@ -383,6 +384,129 @@ pub extern "system" fn Java_com_vibemote_bridge_RustCore_nativeEncodeHidScroll<'
     .unwrap_or_else(|_| JObject::null().into_raw())
 }
 
+// ============================================================ 鼠标 / 文本 / 通用按键
+
+#[no_mangle]
+pub extern "system" fn Java_com_vibemote_bridge_RustCore_nativeMouseMove(
+    _env: JNIEnv,
+    _this: JObject,
+    dx: jint,
+    dy: jint,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        with_client(|c| c.mouse_move(dx, dy));
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_vibemote_bridge_RustCore_nativeMouseButton(
+    mut env: JNIEnv,
+    _this: JObject,
+    button: JString,
+    down: jboolean,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let button = jstring_to_string(&mut env, &button).unwrap_or_default();
+        with_client(|c| c.mouse_button(&button, down != 0));
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_vibemote_bridge_RustCore_nativeMouseClick(
+    mut env: JNIEnv,
+    _this: JObject,
+    button: JString,
+    double_click: jboolean,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let button = jstring_to_string(&mut env, &button).unwrap_or_default();
+        with_client(|c| c.mouse_click(&button, double_click != 0));
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_vibemote_bridge_RustCore_nativeTypeText(
+    mut env: JNIEnv,
+    _this: JObject,
+    text: JString,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let text = jstring_to_string(&mut env, &text).unwrap_or_default();
+        with_client(|c| c.type_text(&text));
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_vibemote_bridge_RustCore_nativeSendKey(
+    mut env: JNIEnv,
+    _this: JObject,
+    spec: JString,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let spec = jstring_to_string(&mut env, &spec).unwrap_or_default();
+        with_client(|c| c.send_key(&spec));
+    }));
+}
+
+/// 4 字节 Report ID 2：`[buttons, dx, dy, 0]`。
+#[no_mangle]
+pub extern "system" fn Java_com_vibemote_bridge_RustCore_nativeEncodeHidMouseMove(
+    env: JNIEnv,
+    _this: JObject,
+    dx: jint,
+    dy: jint,
+    buttons: jint,
+) -> jbyteArray {
+    catch_unwind(AssertUnwindSafe(|| {
+        let frame = encode_mouse_move(dx, dy, buttons.clamp(0, 7) as u8);
+        env.byte_array_from_slice(&frame.data)
+            .map(|a| a.into_raw())
+            .unwrap_or_else(|_| JObject::null().into_raw())
+    }))
+    .unwrap_or_else(|_| JObject::null().into_raw())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_vibemote_bridge_RustCore_nativeEncodeHidMouseButton(
+    mut env: JNIEnv,
+    _this: JObject,
+    button: JString,
+    down: jboolean,
+) -> jbyteArray {
+    catch_unwind(AssertUnwindSafe(|| {
+        let button = jstring_to_string(&mut env, &button).unwrap_or_default();
+        match encode_mouse_button(&button, down != 0) {
+            Some(frame) => env
+                .byte_array_from_slice(&frame.data)
+                .map(|a| a.into_raw())
+                .unwrap_or_else(|_| JObject::null().into_raw()),
+            None => JObject::null().into_raw(),
+        }
+    }))
+    .unwrap_or_else(|_| JObject::null().into_raw())
+}
+
+/// 返回 JSON 帧序列：`{"ok":true,"frames":[...]}` / `{"ok":false,"error":"..."}`。
+#[no_mangle]
+pub extern "system" fn Java_com_vibemote_bridge_RustCore_nativeEncodeHidMouseClick(
+    mut env: JNIEnv,
+    _this: JObject,
+    button: JString,
+    double_click: jboolean,
+) -> jstring {
+    catch_unwind(AssertUnwindSafe(|| {
+        let button = jstring_to_string(&mut env, &button).unwrap_or_default();
+        let payload = match encode_mouse_click(&button, double_click != 0) {
+            Some(frames) => serde_json::json!({ "ok": true, "frames": frames }),
+            None => serde_json::json!({ "ok": false, "error": "invalid mouse button" }),
+        };
+        env.new_string(payload.to_string())
+            .map(|s| s.into_raw())
+            .unwrap_or_else(|_| JObject::null().into_raw())
+    }))
+    .unwrap_or_else(|_| JObject::null().into_raw())
+}
+
 // 让 ClientMsg 在本模块被引用（native 侧后续扩展宏消息时无需再导包）
 #[allow(dead_code)]
 fn _protocol_marker(msg: ClientMsg) -> String {
@@ -420,5 +544,17 @@ mod tests {
     #[test]
     fn default_clients_without_init_do_not_panic() {
         assert!(with_client(|_| ()).is_none());
+    }
+
+    #[test]
+    fn mouse_hid_encoding_matches_core_contract() {
+        let mv = encode_mouse_move(300, -300, 1);
+        assert_eq!(mv.data, vec![1, 127, (-127i8) as u8, 0]);
+        assert_eq!(encode_mouse_button("middle", true).unwrap().data[0], 4);
+        assert!(encode_mouse_button("bogus", true).is_none());
+        let click = encode_mouse_click("left", true).unwrap();
+        assert_eq!(click.len(), 4);
+        let click_json = serde_json::json!({ "ok": true, "frames": click }).to_string();
+        assert!(click_json.contains("\"ok\":true"));
     }
 }

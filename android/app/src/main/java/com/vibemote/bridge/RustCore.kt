@@ -63,4 +63,12 @@ object RustCore {
     external fun nativeGetHidDescriptor(): ByteArray
     external fun nativeEncodeHidMacro(stepsJson: String, hidFallback: String): String
     external fun nativeEncodeHidScroll(delta: Int): ByteArray
+    external fun nativeMouseMove(dx: Int, dy: Int)
+    external fun nativeMouseButton(button: String, down: Boolean)
+    external fun nativeMouseClick(button: String, doubleClick: Boolean)
+    external fun nativeTypeText(text: String)
+    external fun nativeSendKey(spec: String)
+    external fun nativeEncodeHidMouseMove(dx: Int, dy: Int, buttons: Int): ByteArray
+    external fun nativeEncodeHidMouseButton(button: String, down: Boolean): ByteArray
+    external fun nativeEncodeHidMouseClick(button: String, doubleClick: Boolean): String
 }

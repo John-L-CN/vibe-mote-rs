@@ -102,6 +102,15 @@ class IdleDimmer(
         reschedule()
     }
 
+    /** Agent 等待确认时短暂微亮：唤醒后仅在指定时长内保持亮屏，随后重新进入暗屏计时。 */
+    fun wakeFor(durationMs: Long) {
+        wake()
+        handler.removeCallbacks(dimRunnable)
+        if (!paused && dimEnabled) {
+            handler.postDelayed(dimRunnable, durationMs)
+        }
+    }
+
     fun release() {
         handler.removeCallbacksAndMessages(null)
         overlay.stopClock()

@@ -96,13 +96,13 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_marginStart="16dp"
-            android:layout_marginTop="12dp"
+            android:layout_marginTop="10dp"
             android:layout_marginEnd="16dp"
             android:background="@drawable/bg_card"
             android:clickable="true"
             android:focusable="true"
             android:orientation="vertical"
-            android:padding="16dp"
+            android:padding="14dp"
             app:layout_constraintEnd_toEndOf="parent"
             app:layout_constraintStart_toStartOf="parent"
             app:layout_constraintTop_toBottomOf="@id/topCapsule">
@@ -119,49 +119,101 @@
                 android:id="@+id/subtitleText"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:minHeight="30dp"
+                android:layout_marginTop="3dp"
+                android:minHeight="26dp"
+                android:ellipsize="end"
+                android:maxLines="2"
                 android:text="@string/subtitle_placeholder"
                 android:textColor="?attr/vm_text_primary"
-                android:textSize="20sp"
+                android:textSize="18sp"
                 android:textStyle="bold" />
 
             <TextView
                 android:id="@+id/subtitleHint"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
+                android:layout_marginTop="5dp"
+                android:ellipsize="end"
+                android:maxLines="1"
                 android:text="@string/subtitle_hint"
                 android:textColor="?attr/vm_text_tertiary"
                 android:textSize="11sp" />
         </LinearLayout>
 
-        <androidx.recyclerview.widget.RecyclerView
-            android:id="@+id/actionGrid"
+        <com.vibemote.ui.SegmentedPillView
+            android:id="@+id/viewSegment"
             android:layout_width="0dp"
-            android:layout_height="0dp"
-            android:layout_marginStart="10dp"
-            android:layout_marginTop="6dp"
-            android:layout_marginEnd="4dp"
-            android:layout_marginBottom="4dp"
-            android:clipToPadding="false"
-            android:overScrollMode="never"
-            app:layout_constraintBottom_toTopOf="@id/fixedRow"
-            app:layout_constraintEnd_toStartOf="@id/scrollStrip"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="16dp"
+            android:layout_marginTop="8dp"
+            android:layout_marginEnd="16dp"
+            app:layout_constraintEnd_toEndOf="parent"
             app:layout_constraintStart_toStartOf="parent"
             app:layout_constraintTop_toBottomOf="@id/subtitleCard" />
+
+        <FrameLayout
+            android:id="@+id/centerHost"
+            android:layout_width="0dp"
+            android:layout_height="0dp"
+            android:layout_marginTop="2dp"
+            android:layout_marginBottom="2dp"
+            app:layout_constraintBottom_toTopOf="@id/fixedRow"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintStart_toStartOf="parent"
+            app:layout_constraintTop_toBottomOf="@id/viewSegment">
+
+            <androidx.recyclerview.widget.RecyclerView
+                android:id="@+id/actionGrid"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:layout_marginStart="10dp"
+                android:layout_marginTop="4dp"
+                android:layout_marginEnd="40dp"
+                android:layout_marginBottom="4dp"
+                android:clipToPadding="false"
+                android:overScrollMode="never" />
+
+            <com.vibemote.ui.UtilityPanelView
+                android:id="@+id/utilityPanel"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:layout_marginStart="4dp"
+                android:layout_marginTop="2dp"
+                android:layout_marginEnd="38dp"
+                android:layout_marginBottom="2dp"
+                android:visibility="gone" />
+
+            <com.vibemote.ui.TrackpadView
+                android:id="@+id/trackpad"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:layout_marginStart="16dp"
+                android:layout_marginTop="4dp"
+                android:layout_marginEnd="16dp"
+                android:layout_marginBottom="4dp"
+                android:visibility="gone" />
+
+            <com.vibemote.ui.ScrollStripView
+                android:id="@+id/scrollStrip"
+                android:layout_width="28dp"
+                android:layout_height="match_parent"
+                android:layout_gravity="end|top"
+                android:layout_marginTop="4dp"
+                android:layout_marginEnd="8dp"
+                android:layout_marginBottom="4dp" />
+        </FrameLayout>
 
         <LinearLayout
             android:id="@+id/fixedRow"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_marginStart="16dp"
-            android:layout_marginEnd="6dp"
+            android:layout_marginEnd="16dp"
             android:layout_marginBottom="8dp"
             android:baselineAligned="false"
             android:orientation="horizontal"
             app:layout_constraintBottom_toTopOf="@id/voiceDeck"
-            app:layout_constraintEnd_toStartOf="@id/scrollStrip"
+            app:layout_constraintEnd_toEndOf="parent"
             app:layout_constraintStart_toStartOf="parent" />
 
         <com.vibemote.ui.VoiceDeckView
@@ -169,21 +221,10 @@
             android:layout_width="0dp"
             android:layout_height="84dp"
             android:layout_marginStart="16dp"
-            android:layout_marginEnd="6dp"
-            android:layout_marginBottom="14dp"
-            app:layout_constraintBottom_toBottomOf="parent"
-            app:layout_constraintEnd_toStartOf="@id/scrollStrip"
-            app:layout_constraintStart_toStartOf="parent" />
-
-        <com.vibemote.ui.ScrollStripView
-            android:id="@+id/scrollStrip"
-            android:layout_width="34dp"
-            android:layout_height="0dp"
-            android:layout_marginTop="12dp"
-            android:layout_marginEnd="8dp"
+            android:layout_marginEnd="16dp"
             android:layout_marginBottom="14dp"
             app:layout_constraintBottom_toBottomOf="parent"
             app:layout_constraintEnd_toEndOf="parent"
-            app:layout_constraintTop_toBottomOf="@id/subtitleCard" />
+            app:layout_constraintStart_toStartOf="parent" />
     </androidx.constraintlayout.widget.ConstraintLayout>
 </FrameLayout>

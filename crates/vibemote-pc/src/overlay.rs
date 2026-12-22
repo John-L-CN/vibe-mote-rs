@@ -89,6 +89,10 @@ pub enum UiEvent {
     PresetsReset {
         reply: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
     },
+    /// 本机回环控制台 POST /api/agent/status 推送的 Agent 状态。
+    AgentStatusPush(vibemote_core::protocol::AgentStatusPayload),
+    /// 本机回环控制台 DELETE /api/agent/status 清空 Agent 状态。
+    AgentStatusClear,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

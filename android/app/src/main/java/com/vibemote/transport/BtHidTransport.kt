@@ -11,6 +11,7 @@ import android.content.Context
 import android.os.Build
 import androidx.annotation.RequiresApi
 import com.vibemote.bridge.RustCore
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
 
@@ -40,6 +41,9 @@ class BtHidTransport(
     private val mainExecutor = Executors.newSingleThreadExecutor()
     private val sendExecutor = Executors.newSingleThreadExecutor()
     private val executor = Executors.newSingleThreadExecutor()
+    /** 当前按住的鼠标键位（供移动报告携带 buttons 字段）。 */
+    @Volatile
+    private var buttonsState = 0
 
     private val serviceListener = object : BluetoothProfile.ServiceListener {
         override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
@@ -271,6 +275,11 @@ class BtHidTransport(
             return
         }
         val frames = obj.optJSONArray("frames") ?: return
+        sendFrames(frames)
+    }
+
+    /** 在串行发送线程上按帧延迟逐条发送 HID 报告（非阻塞 UI / 主线程）。 */
+    private fun sendFrames(frames: JSONArray) {
         if (frames.length() == 0) return
         sendExecutor.execute {
             for (i in 0 until frames.length()) {
@@ -295,6 +304,90 @@ class BtHidTransport(
             null
         } ?: return
         sendExecutor.execute { sendReport(2, data) }
+    }
+
+    private fun buttonMask(button: String): Int = when (button.trim().lowercase()) {
+        "left" -> 0x01
+        "right" -> 0x02
+        "middle" -> 0x04
+        else -> 0
+    }
+
+    override fun sendMouseMove(dx: Int, dy: Int) {
+        if (dx == 0 && dy == 0) return
+        val data = try {
+            RustCore.nativeEncodeHidMouseMove(dx, dy, buttonsState)
+        } catch (_: Throwable) {
+            return
+        }
+        if (data.size != 4) return
+        sendExecutor.execute { sendReport(2, data) }
+    }
+
+    override fun sendMouseButton(button: String, down: Boolean) {
+        val mask = buttonMask(button)
+        if (mask == 0) return
+        buttonsState = if (down) buttonsState or mask else buttonsState and mask.inv()
+        val data = try {
+            RustCore.nativeEncodeHidMouseButton(button, down)
+        } catch (_: Throwable) {
+            return
+        }
+        if (data.size != 4) return
+        sendExecutor.execute { sendReport(2, data) }
+    }
+
+    override fun sendMouseClick(button: String, doubleClick: Boolean) {
+        val encoded = try {
+            RustCore.nativeEncodeHidMouseClick(button, doubleClick)
+        } catch (_: Throwable) {
+            return
+        }
+        val obj = try { JSONObject(encoded) } catch (_: Throwable) { return }
+        if (!obj.optBoolean("ok", false)) {
+            onStatus(obj.optString("error", "无法编码鼠标点击"))
+            return
+        }
+        obj.optJSONArray("frames")?.let { sendFrames(it) }
+    }
+
+    override fun sendTypeText(text: String) {
+        if (text.isEmpty()) return
+        val steps = JSONArray().put(
+            JSONObject().put("kind", "text").put("value", text)
+        ).toString()
+        val encoded = try {
+            RustCore.nativeEncodeHidMacro(steps, "")
+        } catch (_: Throwable) {
+            return
+        }
+        val obj = try { JSONObject(encoded) } catch (_: Throwable) { return }
+        if (!obj.optBoolean("ok", false)) {
+            val msg = obj.optString("error", "无法编码该文本")
+            onStatus(if (msg.contains("ASCII") || msg.contains("非 ASCII")) {
+                "蓝牙 HID 模式仅支持 ASCII 文本，请切换到 WiFi / USB 模式输入中文"
+            } else msg)
+            return
+        }
+        obj.optJSONArray("frames")?.let { sendFrames(it) }
+    }
+
+    override fun sendKey(spec: String) {
+        if (spec.isBlank()) return
+        val steps = JSONArray().put(
+            JSONObject().put("kind", "key").put("spec", spec)
+        ).toString()
+        val encoded = try {
+            RustCore.nativeEncodeHidMacro(steps, "")
+        } catch (_: Throwable) {
+            return
+        }
+        val obj = try { JSONObject(encoded) } catch (_: Throwable) { return }
+        if (!obj.optBoolean("ok", false)) {
+            onStatus(obj.optString("error", "无法编码按键：$spec"))
+            return
+        }
+        obj.optJSONArray("frames")?.let { sendFrames(it) }
     }
 
     override fun selectPreset(presetId: String, locked: Boolean) {

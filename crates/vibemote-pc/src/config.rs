@@ -129,6 +129,12 @@ pub struct Config {
     /// 当前激活的 Agent 预设 id
     #[serde(default = "default_active_preset")]
     pub active_preset: String,
+    /// 可选：任意 JSON 状态文件或追加式 JSONL 日志路径（空 = 自动探测已知默认路径）
+    #[serde(default)]
+    pub agent_status_file: String,
+    /// 手机已连接时是否监听 Agent 状态文件
+    #[serde(default = "default_true")]
+    pub agent_status_watch: bool,
 }
 
 impl Default for Config {
@@ -155,6 +161,8 @@ impl Default for Config {
             mobile_tokens: Vec::new(),
             auto_follow_preset: true,
             active_preset: default_active_preset(),
+            agent_status_file: String::new(),
+            agent_status_watch: true,
         }
     }
 }
@@ -416,6 +424,10 @@ impl Config {
         self.active_preset = self.active_preset.trim().to_string();
         if self.active_preset.is_empty() {
             self.active_preset = default_active_preset();
+        }
+        self.agent_status_file = self.agent_status_file.trim().to_string();
+        if self.agent_status_file.chars().count() > 1024 {
+            return Err("agent_status_file 路径过长".into());
         }
         Ok(())
     }

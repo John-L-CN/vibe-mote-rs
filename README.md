@@ -1,4 +1,4 @@
-# VibeMote RS v0.0.1
+# VibeMote RS v0.4.0
 
 把 **Google TV / Chromecast 蓝牙遥控器** 和 **旧 Android 手机（5.0+）** 变成 Windows 上的 Vibe Coding 语音/快捷控制台。
 
@@ -29,9 +29,10 @@
 
 ```text
 vibe-mote-rs/
-├── Cargo.toml                         # Cargo Workspace（version 0.0.1, edition 2021, MIT）
+├── Cargo.toml                         # Cargo Workspace（version 0.4.0, edition 2021, MIT）
 ├── README.md
 ├── scripts/
+│   ├── agent-hooks/                   # Agent 状态接入：push-status.ps1 与 Hooks 配置示例
 │   ├── build-android-rust.ps1         # Windows 一键交叉编译 Android .so（cargo-ndk, API 21）
 │   └── build-android-rust.sh          # Linux / macOS 一键交叉编译 Android .so
 ├── crates/
@@ -46,6 +47,7 @@ vibe-mote-rs/
 │   │   │   ├── main.rs                # DaemonState 统一调度（on_voice_* / on_macro / on_scroll）
 │   │   │   ├── server.rs              # 0.0.0.0:18788 WS 服务 + PIN/Token + UDP 18789 发现
 │   │   │   ├── window_watch.rs        # Win32 前景窗口进程名/标题识别 → 自动推荐模板
+│   │   │   ├── harness_watch.rs       # Agent 状态文件（JSON / JSONL）增量 tail 监听
 │   │   │   ├── audio.rs               # 保留 Chromecast ADPCM 链路 + 复用 vibemote-core::pcm
 │   │   │   ├── keys.rs                # OEM 键位 + 精细滚轮 + 复合宏执行引擎
 │   │   │   ├── config.rs              # 手机服务端配置（向后兼容旧 config.json）+ presets.json
@@ -84,7 +86,7 @@ vibe-mote-rs/
 | 3 | `chatgpt` · ChatGPT | 对话与写作 | 新对话 `Ctrl+Shift+O`、复制回复 `Ctrl+Shift+C`、侧边栏 `Ctrl+Shift+S`、换行 `Shift+Enter`、`继续`+Enter、刷新 `Ctrl+R` |
 | 4 | `gemini` · Gemini | Gemini Web / CLI | 上标签 `Ctrl+PageUp`、下标签 `Ctrl+PageDown`、`/clear`+Enter、`/compress`+Enter、`继续，给出完整实现`+Enter、新对话 `Ctrl+L` |
 | 5 | `antigravity` · Antigravity | Google Antigravity | 对话 `Ctrl+L`、编辑 `Ctrl+I`、接受变更 `Ctrl+Enter`、命令面板 `Ctrl+Shift+P`、切终端 `` Ctrl+` ``、`继续`+Enter |
-| 6 | `deepseek_harness` · DeepSeek | DeepSeek / DSH | `/compact`+Enter、`/clear`+Enter、中断 `Ctrl+C`、上标签 `Ctrl+PageUp`、下标签 `Ctrl+PageDown`、`继续`+Enter |
+| 6 | `deepseek_harness` · DeepSeek Harness | DeepSeek Harness / DSH | `/compact`+Enter、`/clear`+Enter、中断 `Ctrl+C`、上标签 `Ctrl+PageUp`、下标签 `Ctrl+PageDown`、`继续`+Enter |
 | 7 | `qoder` · Qoder | AI 编程 IDE | AI Chat `Ctrl+L`、Agent `Ctrl+I`、行内生成 `Ctrl+K`、全部接受 `Ctrl+Enter`、侧边栏 `Ctrl+B`、切终端 `` Ctrl+` `` |
 | 8 | `zcode` · ZCode | ZCode AI 编辑器 | AI 面板 `Ctrl+L`、行内编辑 `Ctrl+K`、确认变更 `Ctrl+Enter`、切终端 `` Ctrl+` ``、上一项 `Ctrl+[`、下一项 `Ctrl+]` |
 | 9 | `kimicode` · KimiCode | Kimi 编程助手 | 切模式 `Shift+Tab`、`/compact`+Enter、`/clear`+Enter、`/reset`+Enter、中断 `Ctrl+C`、上条历史 `Up` |
@@ -103,9 +105,14 @@ vibe-mote-rs/
 - **Apple HIG 极简双主题**：默认 **Deep Space OLED 深空黑**（`#000000` / `#141416` / `#1C1C1E` + `1dp` 微高光描边 + Apple Blue `#0A84FF` / 聆听 `#30D158` / 润色 `#FF9F0A` / 错误 `#FF453A`）与 **Ceramic Light 陶瓷白**；无 Compose / Flutter / 实时 GPU 模糊，老机型可保持 60 fps。
 - **四区主界面**（竖屏单手 + 横屏支架两套布局）：
   1. **顶部灵动状态胶囊**：连接状态呼吸点 + 模式标签（WiFi / USB / 蓝牙 HID）+ 实时 RTT 毫秒 + 当前 Agent 模板胶囊（点按弹出 12 套模板选择 Sheet，含自动跟随开关）+ 设置。
-  2. **实时字幕视窗**：聆听时流式渲染 PC 回传的 `partial` 字幕；润色态琥珀色；完成后保留最近一句可轻点复制。
-  3. **Bento 操控矩阵**：上区 `2×3`（竖屏）/ `3×2`（横屏）动态动作卡（图标 + 标签 + 快捷键，Ripple + 弹簧缩放 0.96f 80ms / 过冲回弹 140ms + 触觉反馈）；下区 4 个固定肌肉记忆键；右侧自定义 `ScrollStripView` 惯性滚轮条（按位移触发滚轮、刻度震动、松手弹簧归位）。
-  4. **底部悬浮语音主场 `VoiceDeckView`**：Canvas 60 fps 对称声波柱（Rust 返回 RMS 电平驱动）；三种交互方式可切换：**按住说话**（大容差 + 上滑取消 + 左滑锁定免提）、**轻点开始 / 再点结束**、**音量键 PTT**（按住 `音量-` 说话、短按 `音量+` 发送 `Enter`）。
+  2. **顶部双态 Live Activity 状态卡**：语音态（`listening` / `polishing` / `error`，或刚完成语音 3 秒内）保持豆包实时字幕；待命态显示 Agent / Harness 实时状态——彩色呼吸状态点 + 状态徽章（思考中蓝 `#0A84FF` / 调用工具青 `#64D2FF` / 等待确认琥珀 `#FF9F0A` / 已完成绿 `#30D158` / 异常红 `#FF453A` / 待命灰）+ Agent 标题 + 工具胶囊 + 最多 2 行摘要 + 底部 1–3 个上下文快捷审批胶囊按钮（点击经当前 transport 触发快捷键/宏）。`waiting_approval` 或 `needs_attention` 可触发柔和双脉冲震动并在防烧屏暗屏态微亮唤醒 5 秒。
+  3. **中区三视图分段切换**（`指令` · `触控板` · `工具`，Segmented Pill + 触觉反馈），底部固定 4 键与 `VoiceDeckView` 始终常驻：
+     - **指令（Agent Bento Deck）**：`2×3`（竖屏）/ `3×2`（横屏）动态动作卡，长按可编辑；右侧显示独立 `ScrollStripView`。
+     - **触控板（`TrackpadView`，WiFi/USB 与蓝牙 HID 双支持）**：深色磨砂圆角板（20dp 圆角 + 顶点阵纹理 + 顶部微高光，零 GPU 模糊）；右边缘 32dp 单指滚动带（全程锁死滚屏不误移光标）；主区单指非线性加速移动光标、轻点左键、快速双击左键、双击第二下按住拖拽、双指滚动（冻结光标）、双指轻点右键；底部左右键区域按住支持拖拽；滚动推至上下极值区域可进入连续滚屏。进入触控板视图时隐藏外部滚动条。
+     - **工具（`UtilityPanelView`）**：键入文本（弹出输入弹窗，`TypeText` 非阻塞输入中文/英文，可发送文本或发送并回车；蓝牙 HID 仅 ASCII 并提示限制）、CLI 快捷审批排（`1` `2` `3` `y` `n` `Tab`）、常用编辑与系统（全选/复制/粘贴/保存/截图/锁屏）、方向键与媒体控制，右侧保留独立滚动条。
+  4. **升级版 `ScrollStripView`**：28dp 宽、极细微凹槽 + 居中悬浮胶囊滑块 + 上下微符号；拖动时高亮 Apple Blue 并轻刻度震动、松手弹性回中；两段手感——常规拖动按位移 1:1 滚屏，推至上下两端（距边缘 <22% 高度）按住进入 60~140ms 动态连续滚动。
+  5. **底部悬浮语音主场 `VoiceDeckView`**：Canvas 60 fps 对称声波柱（Rust 返回 RMS 电平驱动）；三种交互方式可切换：**按住说话**（大容差 + 上滑取消 + 左滑锁定免提）、**轻点开始 / 再点结束**、**音量键 PTT**（按住 `音量-` 说话、短按 `音量+` 发送 `Enter`）。
+- **设置新增 5 项**：`naturalScroll`（默认 true）、`scrollSensitivity`（0.5–2.5，默认 1.0）、`cursorSpeed`（0.5–3.0，默认 1.2）、`showSideScrollStrip`（默认 true）、`agentAttentionWake`（默认 true）。
 - **配对 Sheet**：
   - WiFi / USB：UDP 自动发现局域网电脑、手动 `IP:端口` + 6 位配对码、USB 有线直连 `127.0.0.1:18788`（附 `adb reverse` 命令）。
   - 蓝牙免上位机：API 28+ 展示系统已配对电脑列表并一键连接；API 21–27 清晰提示系统限制并一键切回 WiFi / USB。
@@ -205,6 +212,33 @@ vibe-mote-rs.exe --version
 | `mobile_tokens` | `[]` | 已配对设备持久 Token（上限 16） |
 | `auto_follow_preset` | `true` | PC 前景窗口自动跟随推荐模板 |
 | `active_preset` | `"cursor"` | 当前 Agent 预设 id |
+| `agent_status_file` | `""` | 可选：JSON / JSONL 状态文件路径（空 = 自动探测已知默认路径） |
+| `agent_status_watch` | `true` | 手机已连接时监听 Agent 状态文件 |
+
+## Agent / Harness 状态接入（v0.4.0）
+
+PC 上位机回环控制台（`127.0.0.1:18787` 起顺延）新增：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `POST` | `/api/agent/status` | 接收 `AgentStatusPayload` JSON；也兼容极简 `{"state":"waiting_approval","summary":"等待确认执行命令"}`，缺省字段自动补齐（`waiting_approval` 默认 `quick_actions` = 批准 `ENTER` / 拒绝 `ESC` / 中断 `CTRL+C`） |
+| `DELETE` | `/api/agent/status` | 手动清空状态并回落 `idle` |
+| `GET` | `/api/agent/status` | 返回当前缓存的 `AgentStatusPayload` 或 `null` |
+
+- **状态值**：`idle` / `thinking` / `tool_use` / `waiting_approval` / `done` / `error`。
+- **字段**：`agent`、`state`、`title`、`summary`、`tool`（可选）、`needs_attention`、`quick_actions`（最多 3 个）、`ttl_secs`（默认 120，0 表示不过期）、`updated_at_ms`。
+- **TTL**：过期自动回落 `idle` 并推送手机；状态同步进 `Welcome` 快照，断线重连立即恢复。
+- **文件监听**：`agent_status_file` 指向 JSON 状态文件或追加式 JSONL 日志，`harness_watch.rs` 增量 tail 解析并推送（仅在手机已连接且 `agent_status_watch == true` 时活跃，未激活时阻塞零轮询）。
+- **前景窗口兜底**：无任何活跃显式状态时，前景窗口切换可推送 `agent: "window", state: "idle"` 的轻量兜底卡片。
+- **零依赖推送脚本与 Hooks 示例**：`scripts/agent-hooks/push-status.ps1`（参数 `-Agent -State -Title -Summary -Tool -Attention`，自动探测 `18787..18802`，静默失败）、`claude-code-hooks.example.json`、`deepseek-harness-hook.example.json`、`README.md`。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\agent-hooks\push-status.ps1 `
+  -Agent deepseek_harness -State waiting_approval -Title "DeepSeek Harness" `
+  -Summary "等待确认执行命令" -Attention
+```
+
+**本机 DSH 探测结论**：DeepSeek Harness 以 Node Web 进程运行，会话日志为 zstd 压缩的 `session.v4.jsonl.zstd`，没有可直接 tail 的明文状态日志；DSH 提供 Claude Code 兼容 hooks 能力，可使用 `scripts/agent-hooks/` 的推送脚本与 Hook 示例接入，或通过 `agent_status_file` 指定任意 JSON / JSONL 状态文件。
 
 外置模板文件 `presets.json`（程序目录）可覆盖内置 12 套模板或追加自定义模板；控制台「恢复默认模板」会删除该文件恢复内置模板。
 
@@ -213,8 +247,8 @@ vibe-mote-rs.exe --version
 ## WebSocket 协议速览（version = 1）
 
 - 帧格式：JSON 文本消息（均带扁平 `"type"` 字段，`#[serde(tag = "type", rename_all = "snake_case")]`），Binary 帧为手机 16 kHz 单声道 PCM16 字节流。
-- **手机 → PC**：`hello`、`ping`、`voice_start`、`voice_end`、`voice_cancel`、`action_trigger`、`macro`、`scroll`、`preset_select`、`preset_auto_follow`、`update_action`。
-- **PC → 手机**：`welcome`（含 `token`、`presets`、`fixed_actions`、`active_preset`、`auto_follow`）、`auth_error`、`pong`、`state`（`phase` / `partial` / `final_text` / `error` / `level`）、`preset_changed`、`presets_updated`。
+- **手机 → PC**：`hello`、`ping`、`voice_start`、`voice_end`、`voice_cancel`、`action_trigger`、`macro`、`scroll`、`preset_select`、`preset_auto_follow`、`update_action`，以及 v0.4.0 新增的 `mouse_move`、`mouse_button`、`mouse_click`、`type_text`、`key`。
+- **PC → 手机**：`welcome`（含 `token`、`presets`、`fixed_actions`、`active_preset`、`auto_follow`，v0.4.0 起含可选 `agent_status`）、`auth_error`、`pong`、`state`（`phase` / `partial` / `final_text` / `error` / `level`）、`preset_changed`、`presets_updated`，以及 v0.4.0 新增的 `agent_status`。
 - **UDP 发现**：广播 `VIBEMOTE_DISCOVER_V1` 到 `255.255.255.255:18789`（并兼容 /24 子网广播），PC 单播回复 `DiscoverReply { protocol_version, server_version, host_name, ws_port, active_preset }`。
 
 ---
@@ -245,6 +279,7 @@ vibe-mote-rs.exe --version
 
 ## 更新记录
 
+- **v0.4.0（2026-12-23）**：触控板 + 常用工具 + 双轨滚轮 + Agent/Harness 状态实时回显——协议扩展鼠标移动/按键/点击、TypeText、Key 与 `AgentStatusPayload`；标准 HID Report ID 2 鼠标编码；PC 端 SendInput 鼠标合成、`/api/agent/status` 接口、状态文件 JSON/JSONL 监听与 TTL/窗口兜底；Android 新增触控板视图、工具视图、三视图分段切换、双态状态卡与 5 项触控/提醒设置；升级两段式滚动条；第 6 套模板统一为 `DeepSeek Harness`。
 - **v0.0.1（2026-12-23）**：首个 Windows + Android 双端发布版（基于 v0.3.0 内部基线）——补齐 Android 14+ `connectedDevice` 前台服务权限与降级；修复惯性滚轮回弹动画；修复手机连续语音缓冲误清与 `polishing` 状态回推；第 6 套模板统一为 `DeepSeek`（保留 `DeepSeekRuntime` 关键词兼容）；清理临时构建日志。
 - **v0.3.0（2026-12-23）**：双端 Rust 架构升级（Phase 0–5）——Cargo Workspace + 双端共享 `vibemote-core`（协议 / 12 套 Agent 预设 / HID 复合编码 / PCM16 分帧）；PC 端 `DaemonState` 统一语音与动作状态机、手机 WiFi/USB WebSocket 服务端（PIN/Token 鉴权、UDP 自动发现、有界音频队列）、前景窗口自动跟随、网页控制台「手机遥控」页；Android 原生核心库（同步 WS 客户端、指数退避重连、10s 心跳 RTT、JNI 桥）与 minSdk 21 的 Kotlin App（Deep Space / Ceramic Light 双主题、Bento 矩阵 + 滚轮条 + 语音主场、WiFi/USB 与蓝牙 HID 双模式、防烧屏暗屏、前台保活、卡片轻编辑）。
 - v0.2.2（2026-12-22）：统一事件循环零待机轮询（0% 待机 CPU）；ASR 收尾阶段节流与回包处理；Grapheme diff 上屏；BLE 事件驱动断线检测；USBPcap 热启停与严格校验；异步控制台 + `log_seq` 增量日志轮询；Error 静止帧停定时器 + 自绘 5 状态托盘图标。

@@ -121,6 +121,40 @@ impl NetClient {
         self.send_text(ClientMsg::Scroll { delta });
     }
 
+    pub fn mouse_move(&self, dx: i32, dy: i32) {
+        self.send_text(ClientMsg::MouseMove { dx, dy });
+    }
+
+    pub fn mouse_button(&self, button: &str, down: bool) {
+        self.send_text(ClientMsg::MouseButton {
+            button: button.to_string(),
+            down,
+        });
+    }
+
+    pub fn mouse_click(&self, button: &str, double: bool) {
+        self.send_text(ClientMsg::MouseClick {
+            button: button.to_string(),
+            double,
+        });
+    }
+
+    pub fn type_text(&self, text: &str) {
+        if !text.is_empty() {
+            self.send_text(ClientMsg::TypeText {
+                text: text.to_string(),
+            });
+        }
+    }
+
+    pub fn send_key(&self, spec: &str) {
+        if !spec.trim().is_empty() {
+            self.send_text(ClientMsg::Key {
+                spec: spec.to_string(),
+            });
+        }
+    }
+
     pub fn select_preset(&self, preset_id: &str, locked: bool) {
         self.send_text(ClientMsg::PresetSelect {
             preset_id: preset_id.to_string(),
@@ -642,6 +676,7 @@ mod tests {
                 auto_follow: true,
                 presets: vec![],
                 fixed_actions: vec![],
+                agent_status: None,
             };
             ws.send(Message::Text(welcome.to_json())).unwrap();
             let _ = srv_tx.send("welcomed".into());
@@ -757,6 +792,12 @@ mod tests {
         // 发送动作 / 滚轮 / 模板指令不会 panic
         net.trigger_action("cursor", "chat");
         net.send_scroll(2);
+        net.mouse_move(-3, 4);
+        net.mouse_button("left", true);
+        net.mouse_button("left", false);
+        net.mouse_click("right", true);
+        net.type_text("hello");
+        net.send_key("ENTER");
         net.select_preset("claude_code", true);
         net.set_auto_follow(true);
         net.disconnect();
