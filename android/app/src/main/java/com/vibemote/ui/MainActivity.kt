@@ -5,20 +5,24 @@ import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AppOpsManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
+import android.provider.Settings
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
@@ -46,7 +50,7 @@ import com.vibemote.R
 import com.vibemote.bridge.RustCallback
 import com.vibemote.bridge.RustCore
 import com.vibemote.service.ConnectionService
-import com.vibemote.transport.BtHidTransport
+import com.vibemote.transport.BtSppTransport
 import com.vibemote.transport.ConnectionPrefs
 import com.vibemote.transport.RemoteTransport
 import com.vibemote.transport.WifiUsbTransport
@@ -54,7 +58,7 @@ import org.json.JSONObject
 
 /**
  * 唯一 Activity：Apple HIG 极简四区主界面（灵动胶囊 / 实时字幕 / Bento 矩阵 + 滚轮条 / 悬浮语音主场），
- * 同时支持 WiFi 局域网、USB adb reverse 兜底与 Android 9+ 蓝牙 HID 免上位机三种路径。
+ * 手机经 WiFi / USB / 蓝牙 SPP 统一连入同一套 PC 服务端，全功能一致。
  */
 class MainActivity : AppCompatActivity(), RustCallback {
     companion object {
@@ -70,6 +74,7 @@ class MainActivity : AppCompatActivity(), RustCallback {
     private var keepScreenOn = true
     private var idleDimEnabled = true
     private var voiceMode = "hold"
+    private var volumePttEnabled = false
 
     // ---- v0.4.0 触控 / 滚轮 / Agent 偏好 ----
     private var naturalScroll = true
@@ -131,18 +136,18 @@ class MainActivity : AppCompatActivity(), RustCallback {
     private var activePresetId = "cursor"
     private var autoFollow = true
     private var lockedPreset = false
-    private var isBtMode = false
-    private var wifiModeLabel = "WiFi"
+    private var transportLabel = "WiFi"
     private var connectedState = "disconnected"
     private var hostLabel = ""
     private var rttMs = 0
     private var connectedWifiUsb = false
     private var voiceActive = false
     private var lastFinalText = ""
-    private var btStatus = ""
     private var lastVoiceUiState = VoiceDeckView.State.Idle
     private var pendingStartVoice = false
     private var pendingBtAddress: String? = null
+    private var pendingBtPin: String = ""
+    private var pendingBtName: String = ""
     private var serviceStarted = false
 
     // ---- Agent 状态卡 ----
@@ -155,14 +160,22 @@ class MainActivity : AppCompatActivity(), RustCallback {
 
     private var transport: RemoteTransport? = null
     private var wifiTransport: WifiUsbTransport? = null
-    private var btTransport: BtHidTransport? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         lightTheme = prefs.getBoolean("light_theme", false)
         keepScreenOn = prefs.getBoolean("keep_screen_on", true)
         idleDimEnabled = prefs.getBoolean("idle_dim", true)
-        voiceMode = prefs.getString("voice_mode", "hold") ?: "hold"
+        val savedVoiceMode = prefs.getString("voice_mode", "hold") ?: "hold"
+        if (savedVoiceMode == "volume") {
+            // 旧版「音量键 PTT」为互斥模式；迁移为独立开关 + 默认按住说话，可与触摸方式共存
+            voiceMode = "hold"
+            volumePttEnabled = true
+            prefs.edit().putString("voice_mode", "hold").putBoolean("volume_ptt", true).apply()
+        } else {
+            voiceMode = if (savedVoiceMode == "tap") "tap" else "hold"
+            volumePttEnabled = prefs.getBoolean("volume_ptt", false)
+        }
         naturalScroll = ConnectionPrefs.naturalScroll(this)
         scrollSensitivity = ConnectionPrefs.scrollSensitivity(this)
         cursorSpeed = ConnectionPrefs.cursorSpeed(this)
@@ -201,7 +214,7 @@ class MainActivity : AppCompatActivity(), RustCallback {
         } else {
             mutableListOf()
         }
-        val savedActive = prefs.getString("bt_active_preset", null)
+        val savedActive = prefs.getString("mobile_active_preset", null)
         if (!savedActive.isNullOrBlank()) activePresetId = savedActive
         if (presets.isNotEmpty() && presets.none { it.id == activePresetId }) {
             activePresetId = presets.first().id
@@ -268,10 +281,6 @@ class MainActivity : AppCompatActivity(), RustCallback {
             }
 
             override fun onTap() {
-                if (isBtMode) {
-                    transport?.startVoice()
-                    return
-                }
                 if (voiceActive) stopVoiceFromUi(false) else startVoiceFromUi()
             }
         }
@@ -390,7 +399,7 @@ class MainActivity : AppCompatActivity(), RustCallback {
         trackpad.visibility = if (currentTab == 1) View.VISIBLE else View.GONE
         utilityPanel.visibility = if (currentTab == 2) View.VISIBLE else View.GONE
 
-        val showStrip = showSideScrollStrip && currentTab != 1
+        val showStrip = showSideScrollStrip
         scrollStrip.visibility = if (showStrip) View.VISIBLE else View.GONE
         (actionGrid.layoutParams as? ViewGroup.MarginLayoutParams)?.let {
             it.marginEnd = dpInt(if (showStrip) 40f else 10f)
@@ -401,14 +410,19 @@ class MainActivity : AppCompatActivity(), RustCallback {
             utilityPanel.layoutParams = it
         }
         (trackpad.layoutParams as? ViewGroup.MarginLayoutParams)?.let {
-            it.marginEnd = dpInt(16f)
+            it.marginEnd = dpInt(if (showStrip) 40f else 16f)
             trackpad.layoutParams = it
         }
     }
 
+    /**
+     * 统一滚动方向（指令 / 触控板 / 工具三个标签页共用）：
+     * raw +1 = 手指上滑。开启自然滚动时与拖动/滚轮上滚同向（delta = +raw）；
+     * 关闭时反向（delta = -raw）。
+     */
     private fun sendScrollRaw(raw: Int) {
         if (raw == 0) return
-        val delta = if (naturalScroll) -raw else raw
+        val delta = if (naturalScroll) raw else -raw
         withConnectedTransport { it.sendScroll(delta) }
     }
 
@@ -419,8 +433,8 @@ class MainActivity : AppCompatActivity(), RustCallback {
 
     private fun withConnectedTransport(block: (RemoteTransport) -> Unit) {
         val t = transport
-        if (t == null || (!isBtMode && !connectedWifiUsb)) {
-            toast("请先连接电脑或蓝牙 HID（点顶部状态）")
+        if (t == null || !connectedWifiUsb) {
+            toast("请先连接电脑（点顶部状态）")
             return
         }
         block(t)
@@ -661,7 +675,7 @@ class MainActivity : AppCompatActivity(), RustCallback {
     private fun autoReconnectIfNeeded() {
         val saved = ConnectionPrefs.load(this) ?: return
         when (saved.mode) {
-            "wifi", "usb" -> {
+            ConnectionPrefs.MODE_WIFI_USB -> {
                 val token = ConnectionPrefs.token(this)
                 if (token.isNotEmpty() || saved.pin.isNotEmpty()) {
                     connectWifiInternal(
@@ -670,10 +684,41 @@ class MainActivity : AppCompatActivity(), RustCallback {
                     )
                 }
             }
-            "bt" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && hasBtPermission()) {
-                connectBluetoothHidNow(null)
+            ConnectionPrefs.MODE_BT_SPP -> {
+                if (hasBtPermission()) {
+                    connectBluetoothSppNow(
+                        saved.btAddress, saved.pin, saved.btName,
+                        silent = true, preferToken = true
+                    )
+                } else {
+                    pendingBtAddress = saved.btAddress
+                    pendingBtPin = saved.pin
+                    pendingBtName = saved.btName
+                    requestBtPermissionRaw()
+                }
             }
         }
+    }
+
+    /** Android 12+ 运行时申请 BLUETOOTH_CONNECT（读取已配对电脑 / 建立 SPP 连接）。 */
+    private fun requestBtPermissionRaw() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        ActivityCompat.requestPermissions(
+            this,
+            arrayOf(Manifest.permission.BLUETOOTH_CONNECT),
+            REQ_BT
+        )
+    }
+
+    /** 供 ConnectSheet 查询蓝牙权限状态。 */
+    fun btPermissionGranted(): Boolean = hasBtPermission()
+
+    /** 供 ConnectSheet 的「授予蓝牙权限」按钮调用。 */
+    fun requestBtPermissionForSheet() {
+        pendingBtAddress = null
+        pendingBtPin = ""
+        pendingBtName = ""
+        requestBtPermissionRaw()
     }
 
     // ============================================================ 预设 / 动作
@@ -717,35 +762,25 @@ class MainActivity : AppCompatActivity(), RustCallback {
 
     private fun handleActionTrigger(action: ActionButton) {
         val t = transport
-        if (t == null) {
-            toast("请先连接手机（点顶部状态）")
-            return
-        }
-        if (isBtMode) {
-            t.triggerAction(activePresetId, action.id, action.stepsJson(), action.hidFallback)
-            return
-        }
-        if (!connectedWifiUsb) {
+        if (t == null || !connectedWifiUsb) {
             toast("尚未连接电脑（${connectionStateText()}）")
             return
         }
-        t.triggerAction(activePresetId, action.id, action.stepsJson(), action.hidFallback)
+        t.triggerAction(activePresetId, action.id, action.stepsJson())
     }
 
     private fun showEditActionSheet(action: ActionButton) {
         val presetId = activePresetId
-        EditActionSheet(this, palette, presetId, action, isBtMode) { pid, updated ->
+        EditActionSheet(this, palette, presetId, action) { pid, updated ->
             val p = presets.firstOrNull { it.id == pid }
             val idx = p?.contextActions?.indexOfFirst { it.id == updated.id } ?: -1
             if (p != null && idx >= 0) {
                 p.contextActions[idx] = updated
                 LocalOverrides.save(this, pid, updated)
                 renderPreset()
-                if (isBtMode) {
-                    toast("已保存（本机）：${updated.label}")
-                } else if (connectedWifiUsb) {
+                if (connectedWifiUsb) {
                     try {
-                        RustCore.nativeUpdateAction(pid, updated.toJson().toString())
+                        transport?.updateAction(pid, updated.toJson().toString())
                         toast("已同步到电脑：${updated.label}")
                     } catch (_: Throwable) {
                         toast("同步失败，已保存本地")
@@ -763,7 +798,7 @@ class MainActivity : AppCompatActivity(), RustCallback {
             return
         }
         PresetSheet(
-            this, palette, presets, activePresetId, autoFollow, isBtMode,
+            this, palette, presets, activePresetId, autoFollow,
             onSelect = { id -> selectPreset(id) },
             onAutoFollowChanged = { enabled -> setAutoFollow(enabled) }
         ).show()
@@ -773,14 +808,12 @@ class MainActivity : AppCompatActivity(), RustCallback {
         if (presets.none { it.id == id }) return
         activePresetId = id
         lockedPreset = true
-        prefs.edit().putString("bt_active_preset", id).apply()
+        prefs.edit().putString("mobile_active_preset", id).apply()
         renderPreset()
         val name = currentPreset()?.name ?: id
-        if (isBtMode) {
-            toast("已切换模板：$name")
-        } else if (connectedWifiUsb) {
+        if (connectedWifiUsb) {
             try {
-                RustCore.nativeSelectPreset(id, true)
+                transport?.selectPreset(id, true)
                 toast("已切换模板：$name（已锁定，手动选择后暂停自动跟随）")
             } catch (_: Throwable) {
                 toast("切换失败")
@@ -792,13 +825,9 @@ class MainActivity : AppCompatActivity(), RustCallback {
 
     private fun setAutoFollow(enabled: Boolean) {
         autoFollow = enabled
-        if (isBtMode) {
-            toast("蓝牙免上位机模式无 PC 前景窗口跟随")
-            return
-        }
         if (connectedWifiUsb) {
             try {
-                RustCore.nativeSetAutoFollow(enabled)
+                transport?.setAutoFollow(enabled)
                 lockedPreset = false
                 toast("前景窗口自动跟随已${if (enabled) "开启" else "关闭"}")
             } catch (_: Throwable) {
@@ -828,10 +857,16 @@ class MainActivity : AppCompatActivity(), RustCallback {
                 idleDimmer?.setEnabled(keepScreenOn, idleDimEnabled)
             },
             onVoiceModeChanged = { mode ->
-                voiceMode = mode
-                prefs.edit().putString("voice_mode", mode).apply()
-                if (::voiceDeck.isInitialized) voiceDeck.mode = mode
-                toast("语音操作方式：${voiceModeTitle(mode)}")
+                voiceMode = if (mode == "tap") "tap" else "hold"
+                prefs.edit().putString("voice_mode", voiceMode).apply()
+                if (::voiceDeck.isInitialized) voiceDeck.mode = voiceMode
+                toast("触摸语音方式：${voiceModeTitle(voiceMode)}")
+            },
+            volumePttEnabled = volumePttEnabled,
+            onVolumePttChanged = { enabled ->
+                volumePttEnabled = enabled
+                prefs.edit().putBoolean("volume_ptt", enabled).apply()
+                toast("音量键 PTT 已${if (enabled) "开启" else "关闭"}（与触摸方式共存）")
             },
             naturalScroll = naturalScroll,
             scrollSensitivity = scrollSensitivity,
@@ -841,6 +876,10 @@ class MainActivity : AppCompatActivity(), RustCallback {
             onNaturalScrollChanged = { checked ->
                 naturalScroll = checked
                 ConnectionPrefs.setNaturalScroll(this, checked)
+                toast(
+                    if (checked) "自然滚动已开启（手指上滑 → 页面上滚，指令 / 触控板 / 工具统一）"
+                    else "自然滚动已关闭（反向滚动，指令 / 触控板 / 工具统一）"
+                )
             },
             onScrollSensitivityChanged = { value ->
                 scrollSensitivity = value
@@ -867,7 +906,6 @@ class MainActivity : AppCompatActivity(), RustCallback {
 
     private fun voiceModeTitle(mode: String): String = when (mode) {
         "tap" -> "轻点开始 / 再点结束"
-        "volume" -> "音量键 PTT"
         else -> "按住说话"
     }
 
@@ -887,8 +925,19 @@ class MainActivity : AppCompatActivity(), RustCallback {
             onConnectWifi = { host, port, pin, isUsb ->
                 connectWifiInternal(host, port, pin, isUsb, silent = false)
             },
-            onConnectBt = { address -> connectBluetoothHid(address) }
+            onConnectBt = { address, name, pin ->
+                connectBluetoothSpp(address, pin, name)
+            }
         ).show(tab)
+    }
+
+    private fun resetLocalVoiceUi() {
+        voiceActive = false
+        lastVoiceUiState = VoiceDeckView.State.Idle
+        if (::voiceDeck.isInitialized) {
+            voiceDeck.clearLock()
+            voiceDeck.state = VoiceDeckView.State.Idle
+        }
     }
 
     private fun connectWifiInternal(
@@ -902,30 +951,30 @@ class MainActivity : AppCompatActivity(), RustCallback {
         switchToWifiTransport(if (isUsb) "USB" else "WiFi")
         val t = wifiTransport ?: return
         val savedToken = ConnectionPrefs.token(this)
-        val useSavedToken = savedToken.isNotEmpty() && (preferToken || pin.isEmpty())
+        val useSavedToken = savedToken.isNotEmpty() && (preferToken || pin.isBlank())
         val effectiveToken = if (useSavedToken) savedToken else ""
         val effectivePin = if (useSavedToken) "" else pin
         // 保存最近一次连接参数（手动输入过配对码时保留配对码，供 Token 失效后回退）
-        ConnectionPrefs.save(
+        ConnectionPrefs.saveWifiUsb(
             this, host, port,
-            if (preferToken && pin.isNotEmpty()) pin else effectivePin,
-            isUsb, if (isUsb) "usb" else "wifi"
+            if (preferToken && pin.isNotBlank()) pin else effectivePin,
+            isUsb
         )
         if (!silent) toast("正在连接 $host:$port …")
         connectedState = "connecting"
+        hostLabel = if (isUsb) "USB 127.0.0.1" else host
         updateConnectionUi()
         t.connect(host, port, effectivePin, effectiveToken, Build.MODEL ?: "Android", isUsb)
     }
 
     private fun switchToWifiTransport(label: String) {
         val old = transport
-        if (old is BtHidTransport && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            try { old.shutdown() } catch (_: Throwable) {}
-            btTransport = null
-            btStatus = ""
+        if (old is BtSppTransport) {
+            try { old.disconnect() } catch (_: Throwable) {}
         }
-        isBtMode = false
-        wifiModeLabel = label
+        stopConnectionService()
+        connectedWifiUsb = false
+        transportLabel = label
         if (wifiTransport == null) {
             wifiTransport = WifiUsbTransport(
                 label,
@@ -938,6 +987,7 @@ class MainActivity : AppCompatActivity(), RustCallback {
                     runOnUiThread {
                         toast(err)
                         if (voiceActive) stopVoiceFromUi(true) else voiceDeck.clearLock()
+                        maybeShowMicBlockedDialog()
                     }
                 }
             )
@@ -948,68 +998,89 @@ class MainActivity : AppCompatActivity(), RustCallback {
         renderPreset()
     }
 
-    private fun connectBluetoothHid(address: String?) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
-            toast("Android 9+ 才支持蓝牙 HID 免上位机模式，请使用 WiFi / USB")
-            openConnectSheet(0)
-            return
-        }
-        if (!hasBtPermission()) {
-            pendingBtAddress = address
-            ActivityCompat.requestPermissions(
-                this,
-                arrayOf(Manifest.permission.BLUETOOTH_CONNECT),
-                REQ_BT
-            )
-            return
-        }
-        connectBluetoothHidNow(address)
+    private fun resolveBondedBt(address: String): Pair<String, String>? {
+        val pairs = pairedBtDevices()
+        if (pairs.isEmpty()) return null
+        if (address.isBlank()) return pairs.first()
+        return pairs.firstOrNull { it.second.equals(address, ignoreCase = true) }
     }
 
-    @RequiresApi(Build.VERSION_CODES.P)
-    private fun connectBluetoothHidNow(address: String?) {
-        // 切到蓝牙模式前先断开 WiFi / USB 上位机连接
+    private fun connectBluetoothSpp(address: String, pin: String, name: String) {
+        if (!hasBtPermission()) {
+            pendingBtAddress = address
+            pendingBtPin = pin
+            pendingBtName = name
+            requestBtPermissionRaw()
+            return
+        }
+        connectBluetoothSppNow(address, pin, name, silent = false, preferToken = false)
+    }
+
+    /** 蓝牙 SPP 连入同一 PC 服务端（Android 5.0+ 全系支持）。 */
+    private fun connectBluetoothSppNow(
+        address: String,
+        pin: String,
+        name: String,
+        silent: Boolean,
+        preferToken: Boolean
+    ) {
+        val target = resolveBondedBt(address)
+        if (target == null) {
+            if (!silent) toast("未找到已配对的电脑，请先在系统蓝牙中与电脑配对")
+            connectedState = "disconnected"
+            updateConnectionUi()
+            return
+        }
+        val targetName = name.ifBlank { target.first }
+        val targetAddress = target.second
         try { wifiTransport?.disconnect() } catch (_: Throwable) {}
         stopConnectionService()
         wifiTransport = null
         connectedWifiUsb = false
+        resetLocalVoiceUi()
+        val savedToken = ConnectionPrefs.token(this)
+        val useToken = savedToken.isNotEmpty() && (preferToken || pin.isBlank())
+        val effectiveToken = if (useToken) savedToken else ""
+        val effectivePin = if (useToken) "" else pin
+        ConnectionPrefs.saveBtSpp(
+            this, targetName, targetAddress,
+            if (preferToken && pin.isNotBlank()) pin else effectivePin
+        )
+        transportLabel = "蓝牙"
         connectedState = "connecting"
-        if (voiceActive) {
-            voiceActive = false
-            lastVoiceUiState = VoiceDeckView.State.Idle
-            voiceDeck.state = VoiceDeckView.State.Idle
-            voiceDeck.clearLock()
-        }
-        ConnectionPrefs.markBtMode(this)
-        isBtMode = true
-        val bt = BtHidTransport(this) { msg ->
-            runOnUiThread { onBtStatus(msg) }
-        }
-        btTransport = bt
-        transport = bt
-        voiceDeck.mode = voiceMode
-        if (address != null) bt.connectAddress(address) else bt.start()
+        hostLabel = targetName.ifBlank { targetAddress }
         updateConnectionUi()
         renderPreset()
-        subtitleHint.text = if (address != null) "正在连接蓝牙设备…" else btStatus.ifBlank { "蓝牙免上位机模式：电脑端无需运行上位机" }
-    }
+        if (!silent) toast("正在通过蓝牙 SPP 连接 $targetName …")
 
-    private fun onBtStatus(msg: String) {
-        btStatus = msg
-        val connected = msg.contains("已连接：")
-        if (connected) {
-            connectedState = "connected"
-            hostLabel = msg.substringAfter("已连接：")
-        } else if (msg.contains("未连接") || msg.contains("已断开") || msg.contains("拔出") || msg.contains("失败") || msg.contains("未找到")) {
-            connectedState = "disconnected"
-        }
-        val important = msg.contains("失败") || msg.contains("权限") || msg.contains("请先") ||
-            msg.contains("未找到") || msg.contains("中文") || msg.contains("已发送") || msg.contains("已连接：")
-        if (important) toast(msg)
-        updateConnectionUi()
-        if (::subtitleHint.isInitialized && lastVoiceUiState == VoiceDeckView.State.Idle) {
-            subtitleHint.text = btStatus.ifBlank { "蓝牙免上位机模式：电脑端无需运行上位机" }
-        }
+        var btRef: BtSppTransport? = null
+        val bt = BtSppTransport(this, object : BtSppTransport.Callback {
+            override fun onConnectionChanged(state: String, host: String, rttMs: Int) {
+                if (transport !== btRef) return
+                handleTransportConnectionChanged(state, host, rttMs)
+            }
+
+            override fun onServerMessage(json: String) {
+                if (transport !== btRef) return
+                this@MainActivity.handleServerMessage(json)
+            }
+
+            override fun onLevel(level: Float) {
+                if (transport !== btRef) return
+                if (::voiceDeck.isInitialized) voiceDeck.setLevel(level)
+            }
+
+            override fun onMicError(message: String) {
+                if (transport !== btRef) return
+                toast(message)
+                if (voiceActive) stopVoiceFromUi(true) else if (::voiceDeck.isInitialized) voiceDeck.clearLock()
+                maybeShowMicBlockedDialog()
+            }
+        })
+        btRef = bt
+        transport = bt
+        if (::voiceDeck.isInitialized) voiceDeck.mode = voiceMode
+        bt.connect(targetAddress, targetName, effectivePin, effectiveToken)
     }
 
     private fun connectionStateText(): String = when (connectedState) {
@@ -1021,14 +1092,14 @@ class MainActivity : AppCompatActivity(), RustCallback {
     }
 
     private fun modeDescription(): String = when {
-        isBtMode -> "蓝牙 HID 免上位机（${if (connectedState == "connected") "已连接" else "未连接"}）"
-        connectedWifiUsb -> "$wifiModeLabel 上位机（${hostLabel.ifBlank { "电脑" }}）"
+        connectedState == "connected" -> "$transportLabel 上位机（${hostLabel.ifBlank { "电脑" }}）"
+        connectedState == "auth_failed" -> "配对失败"
+        connectedState == "connecting" || connectedState == "reconnecting" -> "$transportLabel 连接中"
         else -> "未连接"
     }
 
     private fun statusSummary(): String = when {
-        isBtMode -> "VibeMote · 蓝牙 HID · ${if (connectedState == "connected") "已连接" else "未连接"} · 轻触屏幕唤醒"
-        connectedState == "connected" -> "VibeMote · $wifiModeLabel 已连接 · 轻触屏幕唤醒"
+        connectedState == "connected" -> "VibeMote · $transportLabel 已连接 · 轻触屏幕唤醒"
         else -> "VibeMote · ${connectionStateText()} · 轻触屏幕唤醒"
     }
 
@@ -1036,7 +1107,6 @@ class MainActivity : AppCompatActivity(), RustCallback {
         if (!::modeLabel.isInitialized) return
         val connected = connectedState == "connected"
         val dotColor = when {
-            isBtMode && connected -> palette.listening
             connected -> palette.listening
             connectedState == "connecting" || connectedState == "reconnecting" -> palette.polishing
             connectedState == "auth_failed" -> palette.error
@@ -1047,15 +1117,13 @@ class MainActivity : AppCompatActivity(), RustCallback {
             setColor(dotColor)
         }
         modeLabel.text = when {
-            isBtMode -> "蓝牙 HID"
-            connectedState == "connected" -> wifiModeLabel
+            connected -> transportLabel
             connectedState == "connecting" -> "连接中"
             connectedState == "reconnecting" -> "重连中"
             connectedState == "auth_failed" -> "配对失败"
             else -> "未连接"
         }
         rttLabel.text = when {
-            isBtMode -> if (connected) "已连接" else if (btStatus.isNotBlank()) "点击连接" else "点击连接"
             connectedState == "connected" -> "${rttMs.coerceAtLeast(0)} ms"
             connectedState == "connecting" -> "连接中…"
             connectedState == "reconnecting" -> "重连中…"
@@ -1064,8 +1132,7 @@ class MainActivity : AppCompatActivity(), RustCallback {
         }
         if (lastVoiceUiState == VoiceDeckView.State.Idle) {
             subtitleHint.text = when {
-                isBtMode -> btStatus.ifBlank { "蓝牙免上位机模式：电脑端无需运行上位机" }
-                connectedState == "connected" -> "已连接 $wifiModeLabel · ${hostLabel.ifBlank { "电脑" }}"
+                connectedState == "connected" -> "已连接 $transportLabel · ${hostLabel.ifBlank { "电脑" }}"
                 connectedState == "connecting" || connectedState == "reconnecting" -> "正在连接 $hostLabel…"
                 connectedState == "auth_failed" -> "配对码或令牌无效，点顶部状态重新连接"
                 else -> "连接电脑后即可开始语音输入（点顶部状态）"
@@ -1076,17 +1143,20 @@ class MainActivity : AppCompatActivity(), RustCallback {
     }
 
     private fun startConnectionService() {
-        if (isBtMode) return
+        if (serviceStarted) {
+            updateConnectionServiceText()
+            return
+        }
         serviceStarted = true
         ConnectionService.start(
             this,
-            "已连接 $wifiModeLabel · ${hostLabel.ifBlank { "电脑" }} · 轻触返回控制台"
+            "已连接 $transportLabel · ${hostLabel.ifBlank { "电脑" }} · 轻触返回控制台"
         )
     }
 
     private fun updateConnectionServiceText() {
-        if (isBtMode || !serviceStarted) return
-        ConnectionService.update(this, "已连接 $wifiModeLabel · ${hostLabel.ifBlank { "电脑" }}")
+        if (!serviceStarted) return
+        ConnectionService.update(this, "已连接 $transportLabel · ${hostLabel.ifBlank { "电脑" }}")
     }
 
     private fun stopConnectionService() {
@@ -1099,19 +1169,23 @@ class MainActivity : AppCompatActivity(), RustCallback {
     // ============================================================ Rust 回调
 
     override fun onConnectionChanged(state: String, host: String, rttMs: Int) {
+        // 已切到蓝牙 SPP 时忽略旧 WiFi/USB Rust 网络线程的迟到回调
+        if (transport is BtSppTransport) return
+        handleTransportConnectionChanged(state, host, rttMs)
+    }
+
+    private fun handleTransportConnectionChanged(state: String, host: String, rttMs: Int) {
         connectedState = state
-        hostLabel = host
+        if (host.isNotBlank()) hostLabel = host
         this.rttMs = rttMs
         val wasConnected = connectedWifiUsb
-        connectedWifiUsb = !isBtMode && state == "connected"
-        if (!isBtMode && state != "connected" && voiceActive) {
-            voiceActive = false
-            lastVoiceUiState = VoiceDeckView.State.Idle
-            voiceDeck.clearLock()
-            voiceDeck.state = VoiceDeckView.State.Idle
+        connectedWifiUsb = state == "connected"
+        if (state != "connected" && voiceActive) {
+            resetLocalVoiceUi()
         }
-        if (!isBtMode && connectedWifiUsb && !wasConnected) {
+        if (connectedWifiUsb && !wasConnected) {
             startConnectionService()
+            updateConnectionServiceText()
         }
         updateConnectionUi()
     }
@@ -1122,6 +1196,12 @@ class MainActivity : AppCompatActivity(), RustCallback {
     }
 
     override fun onServerMessage(json: String) {
+        // Rust 同步 WS 客户端回调：当前已是蓝牙 SPP 时忽略旧连接的迟到消息
+        if (transport is BtSppTransport) return
+        handleServerMessage(json)
+    }
+
+    private fun handleServerMessage(json: String) {
         val obj = try {
             JSONObject(json)
         } catch (_: Throwable) {
@@ -1147,6 +1227,8 @@ class MainActivity : AppCompatActivity(), RustCallback {
                 updateConnectionServiceText()
                 obj.optJSONObject("agent_status")?.let { handleAgentStatus(it) }
                 val serverName = jsonStr(obj, "host_name").ifBlank { hostLabel }
+                if (serverName.isNotBlank()) hostLabel = serverName
+                updateConnectionUi()
                 toast("已连接电脑：$serverName")
             }
             "presets_updated" -> {
@@ -1175,9 +1257,22 @@ class MainActivity : AppCompatActivity(), RustCallback {
             "agent_status" -> handleAgentStatus(obj)
             "auth_error" -> {
                 val msg = jsonStr(obj, "message").ifBlank { "配对失败" }
-                toast("配对失败：$msg")
                 connectedState = "auth_failed"
+                connectedWifiUsb = false
+                resetLocalVoiceUi()
                 updateConnectionUi()
+                try {
+                    AlertDialog.Builder(this)
+                        .setTitle("配对失败")
+                        .setMessage("$msg\n请重新输入电脑端「手机遥控」页显示的 6 位配对码。")
+                        .setPositiveButton("重新配对") { _, _ ->
+                            openConnectSheet(if (transportLabel == "蓝牙") 1 else 0)
+                        }
+                        .setNegativeButton("取消", null)
+                        .show()
+                } catch (_: Throwable) {
+                    toast("配对失败：$msg")
+                }
             }
         }
     }
@@ -1245,8 +1340,7 @@ class MainActivity : AppCompatActivity(), RustCallback {
                         getString(R.string.subtitle_label),
                         getString(R.string.subtitle_placeholder),
                         palette.textPrimary,
-                        if (isBtMode) "蓝牙 HID 模式：语音键发送系统听写快捷键 Win+H"
-                        else "连接电脑后即可开始语音输入"
+                        "连接电脑后即可开始语音输入"
                     )
                 }
                 if (wasVoice) {
@@ -1289,6 +1383,59 @@ class MainActivity : AppCompatActivity(), RustCallback {
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
 
+    /** 系统 AppOps 中 RECORD_AUDIO 是否仍未放行（部分机型 / 隐私开关会在运行时权限已授的情况下仍拦截录音）。 */
+    private fun isRecordAudioAppOpBlocked(): Boolean {
+        if (!hasAudioPermission()) return false
+        return try {
+            val ops = getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager ?: return false
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ops.unsafeCheckOpNoThrow(
+                    AppOpsManager.OPSTR_RECORD_AUDIO,
+                    android.os.Process.myUid(),
+                    packageName
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                ops.checkOpNoThrow(
+                    AppOpsManager.OPSTR_RECORD_AUDIO,
+                    android.os.Process.myUid(),
+                    packageName
+                )
+            }
+            mode != AppOpsManager.MODE_ALLOWED && mode != AppOpsManager.MODE_FOREGROUND
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private var micBlockedDialogShown = false
+
+    private fun maybeShowMicBlockedDialog() {
+        if (micBlockedDialogShown || !isRecordAudioAppOpBlocked()) return
+        micBlockedDialogShown = true
+        try {
+            AlertDialog.Builder(this)
+                .setTitle("麦克风被系统限制")
+                .setMessage("系统隐私权限（AppOps）尚未允许 VibeMote 使用麦克风，录音会初始化失败。请点「打开设置」→ 权限 → 麦克风，选择「允许」，或关闭系统的麦克风隐私开关后重试。")
+                .setPositiveButton("打开设置") { _, _ ->
+                    try {
+                        startActivity(
+                            Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:$packageName")
+                            )
+                        )
+                    } catch (_: Throwable) {
+                        toast("请手动打开系统设置 → 应用 → VibeMote → 权限 → 麦克风")
+                    }
+                }
+                .setNegativeButton("知道了", null)
+                .show()
+        } catch (_: Throwable) {
+            toast("请在系统设置中允许 VibeMote 使用麦克风")
+        }
+    }
+
     private fun hasBtPermission(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
         return ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) ==
@@ -1298,12 +1445,7 @@ class MainActivity : AppCompatActivity(), RustCallback {
     private fun startVoiceFromUi() {
         val t = transport
         if (t == null) {
-            toast("请先连接手机（点顶部状态）")
-            if (::voiceDeck.isInitialized) voiceDeck.clearLock()
-            return
-        }
-        if (isBtMode) {
-            t.startVoice()
+            toast("请先连接电脑（点顶部状态）")
             if (::voiceDeck.isInitialized) voiceDeck.clearLock()
             return
         }
@@ -1324,6 +1466,7 @@ class MainActivity : AppCompatActivity(), RustCallback {
         }
         if (voiceActive) return
         voiceActive = true
+        micBlockedDialogShown = false
         lastVoiceUiState = VoiceDeckView.State.Listening
         voiceDeck.state = VoiceDeckView.State.Listening
         t.startVoice()
@@ -1335,7 +1478,6 @@ class MainActivity : AppCompatActivity(), RustCallback {
 
     private fun stopVoiceFromUi(cancelled: Boolean) {
         val t = transport ?: return
-        if (isBtMode) return
         if (!voiceActive) {
             if (::voiceDeck.isInitialized) voiceDeck.clearLock()
             return
@@ -1388,11 +1530,22 @@ class MainActivity : AppCompatActivity(), RustCallback {
             REQ_BT -> {
                 if (granted) {
                     val addr = pendingBtAddress
+                    val pin = pendingBtPin
+                    val name = pendingBtName
                     pendingBtAddress = null
-                    connectBluetoothHid(addr)
+                    pendingBtPin = ""
+                    pendingBtName = ""
+                    if (addr.isNullOrBlank()) {
+                        // 从连接 Sheet 的「授予蓝牙权限」进入：授权后重新打开蓝牙页
+                        openConnectSheet(1)
+                    } else {
+                        connectBluetoothSppNow(addr, pin, name, silent = false, preferToken = true)
+                    }
                 } else {
                     pendingBtAddress = null
-                    toast("需要「附近的设备 / 蓝牙连接」权限才能使用蓝牙 HID 模式")
+                    pendingBtPin = ""
+                    pendingBtName = ""
+                    toast("需要「附近的设备 / 蓝牙连接」权限才能使用蓝牙 SPP 连接")
                 }
             }
         }
@@ -1400,7 +1553,6 @@ class MainActivity : AppCompatActivity(), RustCallback {
 
     @SuppressLint("MissingPermission")
     fun pairedBtDevices(): List<Pair<String, String>> {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return emptyList()
         if (!hasBtPermission()) return emptyList()
         return try {
             val bm = getSystemService(Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager
@@ -1418,7 +1570,7 @@ class MainActivity : AppCompatActivity(), RustCallback {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         idleDimmer?.onUserInteraction()
-        if (voiceMode == "volume" && !isBtMode) {
+        if (volumePttEnabled) {
             when (event.keyCode) {
                 KeyEvent.KEYCODE_VOLUME_DOWN -> {
                     if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
@@ -1472,9 +1624,7 @@ class MainActivity : AppCompatActivity(), RustCallback {
         idleDimmer?.release()
         if (isFinishing) {
             try { (transport as? WifiUsbTransport)?.disconnect() } catch (_: Throwable) {}
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                try { (transport as? BtHidTransport)?.shutdown() } catch (_: Throwable) {}
-            }
+            try { (transport as? BtSppTransport)?.disconnect() } catch (_: Throwable) {}
             try { RustCore.shutdown() } catch (_: Throwable) {}
             ConnectionService.stop(this)
             ConnectionPrefs.markDisconnected(this)

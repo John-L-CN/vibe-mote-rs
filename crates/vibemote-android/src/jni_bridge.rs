@@ -12,15 +12,60 @@ use jni::objects::{GlobalRef, JByteArray, JObject, JString, JValue};
 use jni::sys::{jboolean, jbyteArray, jfloat, jint, jstring};
 use jni::{JNIEnv, JavaVM};
 
-use vibemote_core::hid::{
-    encode_macro_steps, encode_mouse_button, encode_mouse_click, encode_mouse_move,
-    encode_scroll, HID_REPORT_DESCRIPTOR,
-};
-use vibemote_core::presets::{builtin_presets, ActionButton, MacroStep};
-use vibemote_core::protocol::ClientMsg;
+use vibemote_core::framing::BT_SPP_SERVICE_UUID_STR;
+use vibemote_core::pcm::Pcm16Framer;
+use vibemote_core::presets::{builtin_presets, ActionButton};
 
 use crate::discovery::discover_hosts;
 use crate::net::{NetCallback, NetClient};
+
+/// 蓝牙 SPP 语音链路共用的 PCM16 分帧状态（与 WiFi/USB 相同的 640B / 20ms 帧）。
+struct SppPcm {
+    framer: Pcm16Framer,
+}
+
+impl SppPcm {
+    fn new() -> Self {
+        Self {
+            framer: Pcm16Framer::new(false),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.framer.reset();
+    }
+
+    /// 喂入原始 PCM16 LE，切出的完整 640B 帧顺序拼接返回。
+    fn feed(&mut self, pcm: &[u8]) -> Vec<u8> {
+        let frames = self.framer.feed(pcm);
+        let mut out = Vec::with_capacity(frames.len() * vibemote_core::pcm::PCM_FRAME_BYTES);
+        for frame in frames {
+            out.extend_from_slice(&frame);
+        }
+        out
+    }
+
+    /// 收尾补齐不足 640B 的尾巴帧；无残留时返回空数组。
+    fn flush(&mut self) -> Vec<u8> {
+        match self.framer.flush_partial() {
+            Some(frame) => frame,
+            None => Vec::new(),
+        }
+    }
+
+    fn level(&self) -> f32 {
+        self.framer.level()
+    }
+}
+
+/// 静态单例：Android 端只保留一条蓝牙 SPP 语音分帧链路。
+static SPP_PCM: Mutex<Option<SppPcm>> = Mutex::new(None);
+
+fn with_spp_pcm<T>(f: impl FnOnce(&mut SppPcm) -> T) -> T {
+    let mut guard = SPP_PCM.lock().unwrap_or_else(|p| p.into_inner());
+    let state = guard.get_or_insert_with(SppPcm::new);
+    f(state)
+}
 
 static ENGINE: Mutex<Option<NetClient>> = Mutex::new(None);
 
@@ -319,69 +364,75 @@ pub extern "system" fn Java_com_vibemote_bridge_RustCore_nativeGetBuiltinPresets
     .unwrap_or_else(|_| JObject::null().into_raw())
 }
 
+/// 返回双端共享的蓝牙 SPP 服务 UUID 字符串。
 #[no_mangle]
-pub extern "system" fn Java_com_vibemote_bridge_RustCore_nativeGetHidDescriptor<'local>(
+pub extern "system" fn Java_com_vibemote_bridge_RustCore_nativeGetBtSppUuid<'local>(
     env: JNIEnv<'local>,
     _this: JObject<'local>,
-) -> jbyteArray {
-    catch_unwind(AssertUnwindSafe(|| {
-        env.byte_array_from_slice(HID_REPORT_DESCRIPTOR)
-            .map(|a| a.into_raw())
-            .unwrap_or_else(|_| JObject::null().into_raw())
-    }))
-    .unwrap_or_else(|_| JObject::null().into_raw())
-}
-
-/// 把宏步骤 JSON 编码为蓝牙 HID 报告帧：
-/// 成功 `{"ok":true,"frames":[{"report_id":1,"data":[...],"delay_ms":12}, ...]}`；
-/// 失败 `{"ok":false,"error":"..."}`（例如中文文本无 hid_fallback）。
-#[no_mangle]
-pub extern "system" fn Java_com_vibemote_bridge_RustCore_nativeEncodeHidMacro<'local>(
-    env: JNIEnv<'local>,
-    _this: JObject<'local>,
-    steps_json: JString<'local>,
-    hid_fallback: JString<'local>,
 ) -> jstring {
-    let mut env = env;
     catch_unwind(AssertUnwindSafe(|| {
-        let steps_json = jstring_to_string(&mut env, &steps_json).unwrap_or_default();
-        let hid_fallback = jstring_to_string(&mut env, &hid_fallback).unwrap_or_default();
-        let payload = match serde_json::from_str::<Vec<MacroStep>>(&steps_json) {
-            Err(e) => serde_json::json!({
-                "ok": false,
-                "error": format!("宏步骤 JSON 解析失败：{e}")
-            }),
-            Ok(steps) => {
-                let fb = hid_fallback.trim();
-                let fb = if fb.is_empty() { None } else { Some(fb) };
-                match encode_macro_steps(&steps, fb) {
-                    Ok(frames) => serde_json::json!({ "ok": true, "frames": frames }),
-                    Err(e) => serde_json::json!({ "ok": false, "error": e }),
-                }
-            }
-        };
-        let text = payload.to_string();
-        env.new_string(text)
+        env.new_string(BT_SPP_SERVICE_UUID_STR)
             .map(|s| s.into_raw())
             .unwrap_or_else(|_| JObject::null().into_raw())
     }))
     .unwrap_or_else(|_| JObject::null().into_raw())
 }
 
-/// 返回鼠标滚轮 Report ID 2 的 4 字节报告数据 `[buttons, dx, dy, wheel]`。
+/// 重置蓝牙 SPP 语音 PCM 分帧状态。
 #[no_mangle]
-pub extern "system" fn Java_com_vibemote_bridge_RustCore_nativeEncodeHidScroll<'local>(
+pub extern "system" fn Java_com_vibemote_bridge_RustCore_nativeSppPcmReset<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        with_spp_pcm(|s| s.reset());
+    }));
+}
+
+/// 将输入 PCM16 LE 经 `Pcm16Framer::feed` 切成 0..N 帧 640B 拼接返回。
+#[no_mangle]
+pub extern "system" fn Java_com_vibemote_bridge_RustCore_nativeSppPcmFeed<'local>(
     env: JNIEnv<'local>,
     _this: JObject<'local>,
-    delta: jint,
+    pcm: JByteArray<'local>,
 ) -> jbyteArray {
     catch_unwind(AssertUnwindSafe(|| {
-        let frame = encode_scroll(delta);
-        env.byte_array_from_slice(&frame.data)
+        if pcm.is_null() {
+            return JObject::null().into_raw();
+        }
+        let Ok(bytes) = env.convert_byte_array(&pcm) else {
+            return JObject::null().into_raw();
+        };
+        let out = with_spp_pcm(|s| s.feed(&bytes));
+        env.byte_array_from_slice(&out)
             .map(|a| a.into_raw())
             .unwrap_or_else(|_| JObject::null().into_raw())
     }))
     .unwrap_or_else(|_| JObject::null().into_raw())
+}
+
+/// 收尾补齐不足 640B 的尾巴帧；没有残留时返回空数组。
+#[no_mangle]
+pub extern "system" fn Java_com_vibemote_bridge_RustCore_nativeSppPcmFlush<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+) -> jbyteArray {
+    catch_unwind(AssertUnwindSafe(|| {
+        let out = with_spp_pcm(|s| s.flush());
+        env.byte_array_from_slice(&out)
+            .map(|a| a.into_raw())
+            .unwrap_or_else(|_| JObject::null().into_raw())
+    }))
+    .unwrap_or_else(|_| JObject::null().into_raw())
+}
+
+/// 最新 RMS 电平（0.0..=1.0），供手机声波动画使用。
+#[no_mangle]
+pub extern "system" fn Java_com_vibemote_bridge_RustCore_nativeSppPcmLevel<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+) -> jfloat {
+    catch_unwind(AssertUnwindSafe(|| with_spp_pcm(|s| s.level()))).unwrap_or(0.0f32)
 }
 
 // ============================================================ 鼠标 / 文本 / 通用按键
@@ -448,113 +499,57 @@ pub extern "system" fn Java_com_vibemote_bridge_RustCore_nativeSendKey(
     }));
 }
 
-/// 4 字节 Report ID 2：`[buttons, dx, dy, 0]`。
-#[no_mangle]
-pub extern "system" fn Java_com_vibemote_bridge_RustCore_nativeEncodeHidMouseMove(
-    env: JNIEnv,
-    _this: JObject,
-    dx: jint,
-    dy: jint,
-    buttons: jint,
-) -> jbyteArray {
-    catch_unwind(AssertUnwindSafe(|| {
-        let frame = encode_mouse_move(dx, dy, buttons.clamp(0, 7) as u8);
-        env.byte_array_from_slice(&frame.data)
-            .map(|a| a.into_raw())
-            .unwrap_or_else(|_| JObject::null().into_raw())
-    }))
-    .unwrap_or_else(|_| JObject::null().into_raw())
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_vibemote_bridge_RustCore_nativeEncodeHidMouseButton(
-    mut env: JNIEnv,
-    _this: JObject,
-    button: JString,
-    down: jboolean,
-) -> jbyteArray {
-    catch_unwind(AssertUnwindSafe(|| {
-        let button = jstring_to_string(&mut env, &button).unwrap_or_default();
-        match encode_mouse_button(&button, down != 0) {
-            Some(frame) => env
-                .byte_array_from_slice(&frame.data)
-                .map(|a| a.into_raw())
-                .unwrap_or_else(|_| JObject::null().into_raw()),
-            None => JObject::null().into_raw(),
-        }
-    }))
-    .unwrap_or_else(|_| JObject::null().into_raw())
-}
-
-/// 返回 JSON 帧序列：`{"ok":true,"frames":[...]}` / `{"ok":false,"error":"..."}`。
-#[no_mangle]
-pub extern "system" fn Java_com_vibemote_bridge_RustCore_nativeEncodeHidMouseClick(
-    mut env: JNIEnv,
-    _this: JObject,
-    button: JString,
-    double_click: jboolean,
-) -> jstring {
-    catch_unwind(AssertUnwindSafe(|| {
-        let button = jstring_to_string(&mut env, &button).unwrap_or_default();
-        let payload = match encode_mouse_click(&button, double_click != 0) {
-            Some(frames) => serde_json::json!({ "ok": true, "frames": frames }),
-            None => serde_json::json!({ "ok": false, "error": "invalid mouse button" }),
-        };
-        env.new_string(payload.to_string())
-            .map(|s| s.into_raw())
-            .unwrap_or_else(|_| JObject::null().into_raw())
-    }))
-    .unwrap_or_else(|_| JObject::null().into_raw())
-}
-
-// 让 ClientMsg 在本模块被引用（native 侧后续扩展宏消息时无需再导包）
-#[allow(dead_code)]
-fn _protocol_marker(msg: ClientMsg) -> String {
-    msg.to_json()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vibemote_core::hid::encode_macro_steps;
 
     #[test]
-    fn macro_json_roundtrip_matches_hid_encoder() {
-        let steps = vec![
-            MacroStep::Text {
-                value: "/clear".into(),
-            },
-            MacroStep::Key {
-                spec: "ENTER".into(),
-            },
-        ];
-        let steps_json = serde_json::to_string(&steps).unwrap();
-        let parsed: Vec<MacroStep> = serde_json::from_str(&steps_json).unwrap();
-        let frames = encode_macro_steps(&parsed, None).unwrap();
-        assert_eq!(frames.len(), 14);
-        // 中文无 fallback 报友好错误
-        let chinese = serde_json::to_string(&vec![MacroStep::Text {
-            value: "继续".into(),
-        }])
-        .unwrap();
-        let parsed: Vec<MacroStep> = serde_json::from_str(&chinese).unwrap();
-        assert!(encode_macro_steps(&parsed, None).is_err());
+    fn spp_pcm_feed_slices_640b_frames_and_accumulates_tail() {
+        let mut pcm = SppPcm::new();
+        let input = vec![0x11u8; 1500];
+        // 640B 成 1 帧，剩 860B 再成 1 帧，余 220B 留在分帧器
+        let out = pcm.feed(&input);
+        assert_eq!(out.len(), 1280);
+        assert!(out.iter().all(|&b| b == 0x11));
+        // 无残留时 flush 返回空
+        let tail = pcm.flush();
+        assert_eq!(tail.len(), 640);
+        assert_eq!(&tail[..220], &vec![0x11u8; 220][..]);
+        assert!(tail[220..].iter().all(|&b| b == 0));
+        assert!(pcm.flush().is_empty());
+    }
+
+    #[test]
+    fn spp_pcm_feed_returns_empty_when_less_than_one_frame() {
+        let mut pcm = SppPcm::new();
+        assert!(pcm.feed(&[1u8; 100]).is_empty());
+        assert!(pcm.feed(&[]).is_empty());
+        assert_eq!(pcm.flush().len(), 640);
+        assert!(pcm.flush().is_empty());
+    }
+
+    #[test]
+    fn spp_pcm_level_tracks_signal_and_resets() {
+        let mut pcm = SppPcm::new();
+        assert_eq!(pcm.level(), 0.0);
+        // 440Hz 正弦波、幅度 0.5，喂 10 帧
+        let mut sine = Vec::with_capacity(640 * 10 * 2);
+        for i in 0..(320 * 10) {
+            let t = i as f32 / 16_000.0f32;
+            let v = ((2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.5 * 32767.0) as i16;
+            sine.extend_from_slice(&v.to_le_bytes());
+        }
+        let out = pcm.feed(&sine);
+        assert_eq!(out.len(), 640 * 10);
+        let lv = pcm.level();
+        assert!(lv > 0.1 && lv <= 1.0, "level={lv}");
+        pcm.reset();
+        assert_eq!(pcm.level(), 0.0);
+        assert!(pcm.flush().is_empty());
     }
 
     #[test]
     fn default_clients_without_init_do_not_panic() {
         assert!(with_client(|_| ()).is_none());
-    }
-
-    #[test]
-    fn mouse_hid_encoding_matches_core_contract() {
-        let mv = encode_mouse_move(300, -300, 1);
-        assert_eq!(mv.data, vec![1, 127, (-127i8) as u8, 0]);
-        assert_eq!(encode_mouse_button("middle", true).unwrap().data[0], 4);
-        assert!(encode_mouse_button("bogus", true).is_none());
-        let click = encode_mouse_click("left", true).unwrap();
-        assert_eq!(click.len(), 4);
-        let click_json = serde_json::json!({ "ok": true, "frames": click }).to_string();
-        assert!(click_json.contains("\"ok\":true"));
     }
 }

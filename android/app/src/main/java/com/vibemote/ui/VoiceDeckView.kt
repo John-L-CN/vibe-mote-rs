@@ -42,7 +42,7 @@ class VoiceDeckView @JvmOverloads constructor(
             }
         }
 
-    /** hold | tap | volume */
+    /** hold | tap（音量键 PTT 为独立开关，不与触摸方式互斥） */
     var mode: String = "hold"
         set(value) {
             if (field != value) {
@@ -211,7 +211,6 @@ class VoiceDeckView @JvmOverloads constructor(
             state == State.Listening && locked -> "免提中·点按结束"
             state == State.Listening -> "正在聆听"
             state == State.Polishing -> "润色中…"
-            mode == "volume" -> "音量键说话"
             mode == "tap" -> "轻点开始"
             else -> "按住说话"
         }
@@ -225,7 +224,6 @@ class VoiceDeckView @JvmOverloads constructor(
             state == State.Listening && locked -> "再点一下停止"
             state == State.Listening -> "上滑取消·左滑免提"
             state == State.Polishing -> "二次纠错 / 智能整理"
-            mode == "volume" -> "按住音量- 说话"
             mode == "tap" -> "再点一下结束"
             else -> "松开发送"
         }

@@ -56,8 +56,7 @@ class WifiUsbTransport(
     override fun triggerAction(
         presetId: String,
         actionId: String,
-        stepsJson: String,
-        hidFallback: String?
+        stepsJson: String
     ) {
         RustCore.nativeTriggerAction(presetId, actionId)
     }
@@ -92,6 +91,13 @@ class WifiUsbTransport(
 
     override fun setAutoFollow(enabled: Boolean) {
         RustCore.nativeSetAutoFollow(enabled)
+    }
+
+    override fun updateAction(presetId: String, actionJson: String) {
+        try {
+            RustCore.nativeUpdateAction(presetId, actionJson)
+        } catch (_: Throwable) {
+        }
     }
 
     override fun disconnect() {

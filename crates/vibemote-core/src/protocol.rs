@@ -384,7 +384,6 @@ mod tests {
                     steps: vec![MacroStep::Key {
                         spec: "CTRL+L".into(),
                     }],
-                    hid_fallback: Some("CTRL+L".into()),
                     icon: Some("chat".into()),
                 },
             },

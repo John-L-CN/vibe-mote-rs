@@ -45,6 +45,39 @@ object RustCore {
         nativeShutdown()
     }
 
+    /** 双端共享的蓝牙 SPP 服务 UUID（唯一真相源在 vibemote-core::framing）。 */
+    fun getBtSppUuid(): String = try {
+        nativeGetBtSppUuid() ?: ""
+    } catch (_: Throwable) {
+        ""
+    }
+
+    /** 重置蓝牙 SPP 语音 PCM16 分帧器。 */
+    fun sppPcmReset() {
+        try { nativeSppPcmReset() } catch (_: Throwable) {}
+    }
+
+    /** 喂入原始 PCM16 LE，返回 0..N 个 640B 完整帧的顺序拼接（可能为空数组）。 */
+    fun sppPcmFeed(pcm: ByteArray): ByteArray = try {
+        nativeSppPcmFeed(pcm) ?: ByteArray(0)
+    } catch (_: Throwable) {
+        ByteArray(0)
+    }
+
+    /** 收尾补齐不足 640B 的尾巴帧（可能为空数组）。 */
+    fun sppPcmFlush(): ByteArray = try {
+        nativeSppPcmFlush() ?: ByteArray(0)
+    } catch (_: Throwable) {
+        ByteArray(0)
+    }
+
+    /** 最新 RMS 电平（0.0..=1.0），供声波动画使用。 */
+    fun sppPcmLevel(): Float = try {
+        nativeSppPcmLevel()
+    } catch (_: Throwable) {
+        0f
+    }
+
     external fun nativeInit(callback: RustCallback)
     external fun nativeShutdown()
     external fun nativeDiscoverHosts(timeoutMs: Int): String
@@ -60,15 +93,14 @@ object RustCore {
     external fun nativeSetAutoFollow(enabled: Boolean)
     external fun nativeUpdateAction(presetId: String, actionJson: String)
     external fun nativeGetBuiltinPresetsJson(): String
-    external fun nativeGetHidDescriptor(): ByteArray
-    external fun nativeEncodeHidMacro(stepsJson: String, hidFallback: String): String
-    external fun nativeEncodeHidScroll(delta: Int): ByteArray
     external fun nativeMouseMove(dx: Int, dy: Int)
     external fun nativeMouseButton(button: String, down: Boolean)
     external fun nativeMouseClick(button: String, doubleClick: Boolean)
     external fun nativeTypeText(text: String)
     external fun nativeSendKey(spec: String)
-    external fun nativeEncodeHidMouseMove(dx: Int, dy: Int, buttons: Int): ByteArray
-    external fun nativeEncodeHidMouseButton(button: String, down: Boolean): ByteArray
-    external fun nativeEncodeHidMouseClick(button: String, doubleClick: Boolean): String
+    external fun nativeGetBtSppUuid(): String?
+    external fun nativeSppPcmReset()
+    external fun nativeSppPcmFeed(pcm: ByteArray): ByteArray?
+    external fun nativeSppPcmFlush(): ByteArray?
+    external fun nativeSppPcmLevel(): Float
 }

@@ -22,6 +22,8 @@ class SettingsSheet(
     private val onKeepScreenOnChanged: (Boolean) -> Unit,
     private val onIdleDimChanged: (Boolean) -> Unit,
     private val onVoiceModeChanged: (String) -> Unit,
+    private val volumePttEnabled: Boolean = false,
+    private val onVolumePttChanged: (Boolean) -> Unit = {},
     private val naturalScroll: Boolean = true,
     private val scrollSensitivity: Float = 1.0f,
     private val cursorSpeed: Float = 1.2f,
@@ -82,8 +84,7 @@ class SettingsSheet(
         )
         val modes = listOf(
             Triple("hold", "按住说话", "大容差防漂移 · 上滑取消 · 左滑锁定免提"),
-            Triple("tap", "轻点开始 / 再点结束", "适合桌面支架场景，轻点一次开始聆听"),
-            Triple("volume", "音量键 PTT", "按住音量- 说话；短按音量+ 发送 Enter")
+            Triple("tap", "轻点开始 / 再点结束", "适合桌面支架场景，轻点一次开始聆听")
         )
         for ((mode, title, desc) in modes) {
             val selected = mode == voiceMode
@@ -114,16 +115,36 @@ class SettingsSheet(
             row.addView(d)
             host.container.addView(row, LinearLayout.LayoutParams(lp).apply { topMargin = ctx.dpInt(6f) })
         }
+        host.container.addView(
+            sheetSwitch(ctx, palette, "音量键 PTT（与上方触摸方式共存）", volumePttEnabled) { checked ->
+                onVolumePttChanged(checked)
+            },
+            LinearLayout.LayoutParams(lp).apply { topMargin = ctx.dpInt(10f) }
+        )
+        host.container.addView(
+            sheetHint(
+                ctx, palette,
+                "开启后：按住音量- 说话、短按音量+ 发送 Enter；悬浮语音主场仍按上方选择的触摸方式工作，两者互不冲突、无需二选一。"
+            ),
+            LinearLayout.LayoutParams(lp).apply { topMargin = ctx.dpInt(2f) }
+        )
 
         host.container.addView(
             sheetLabel(ctx, palette, "触控与滚轮"),
             LinearLayout.LayoutParams(lp).apply { topMargin = ctx.dpInt(14f) }
         )
         host.container.addView(
-            sheetSwitch(ctx, palette, "自然滚动（手指上滑 = 内容向上）", naturalScroll) {
+            sheetSwitch(ctx, palette, "自然滚动（指令 / 触控板 / 工具统一）", naturalScroll) {
                 onNaturalScrollChanged(it)
             },
             LinearLayout.LayoutParams(lp).apply { topMargin = ctx.dpInt(4f) }
+        )
+        host.container.addView(
+            sheetHint(
+                ctx, palette,
+                "三个标签页共用同一侧边滚动条与同一方向逻辑。开启：手指上滑 → 页面上滚（与拖动滚动条同向）；关闭：反向滚动。"
+            ),
+            LinearLayout.LayoutParams(lp).apply { topMargin = ctx.dpInt(2f) }
         )
         fun sliderRow(title: String, value: Float, min: Float, max: Float, step: Float, onChange: (Float) -> Unit) {
             val box = LinearLayout(ctx).apply {
@@ -182,7 +203,7 @@ class SettingsSheet(
         host.container.addView(
             sheetHint(
                 ctx, palette,
-                "当前模式：$connectedModeText\nApp v${com.vibemote.BuildConfig.VERSION_NAME} · Rust 核心 vibemote-core 0.4.0\ntoken：${if (ConnectionPrefs.token(ctx).isNotEmpty()) "已保存（下次免配对码）" else "未保存"}"
+                "当前模式：$connectedModeText\nApp v${com.vibemote.BuildConfig.VERSION_NAME} · Rust 核心 vibemote-core ${com.vibemote.BuildConfig.VERSION_NAME}\ntoken：${if (ConnectionPrefs.token(ctx).isNotEmpty()) "已保存（下次免配对码）" else "未保存"}"
             ),
             LinearLayout.LayoutParams(lp).apply { topMargin = ctx.dpInt(4f) }
         )

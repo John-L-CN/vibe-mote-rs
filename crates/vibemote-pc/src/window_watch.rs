@@ -281,14 +281,27 @@ mod tests {
         let h = WindowWatchHandle::spawn(builtin_presets(), move |_ev| {
             c2.fetch_add(1, Ordering::SeqCst);
         });
-        // 未激活：不应触发任何推荐
+        // 未激活：不应触发任何事件
         thread::sleep(Duration::from_millis(120));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         h.set_presets(builtin_presets());
         h.set_active(true);
+        // 等待在途首次检查产生事件（或无前景窗口时等满 2 秒）
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while calls.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
         h.set_active(false);
+        // 给在途检查收尾时间后记录计数；超过一个轮询周期后不应再增长
+        thread::sleep(Duration::from_millis(150));
+        let quiet = calls.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(900));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            quiet,
+            "停用后不应继续轮询触发事件"
+        );
         h.stop();
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]

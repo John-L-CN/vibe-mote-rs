@@ -9,5 +9,6 @@
   "agc": true,
   "overlay": true,
   "keys_enabled": true,
-  "att_hid_handle": "0x0029"
+  "att_hid_handle": "0x0029",
+  "bt_server_enabled": true
 }
