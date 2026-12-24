@@ -52,7 +52,6 @@ data class ActionButton(
     val label: String,
     val shortcut: String,
     val steps: List<MacroStep>,
-    val hidFallback: String? = null,
     val icon: String? = null
 ) {
     fun stepsJson(): String = MacroStep.listToJson(steps).toString()
@@ -62,7 +61,6 @@ data class ActionButton(
         .put("label", label)
         .put("shortcut", shortcut)
         .put("steps", MacroStep.listToJson(steps))
-        .put("hid_fallback", hidFallback ?: JSONObject.NULL)
         .put("icon", icon ?: JSONObject.NULL)
 
     companion object {
@@ -71,8 +69,6 @@ data class ActionButton(
             label = o.optString("label"),
             shortcut = o.optString("shortcut"),
             steps = MacroStep.listFromJson(o.optJSONArray("steps")),
-            hidFallback = if (o.isNull("hid_fallback")) null
-            else o.optString("hid_fallback").takeIf { it.isNotEmpty() },
             icon = if (o.isNull("icon")) null
             else o.optString("icon").takeIf { it.isNotEmpty() }
         )
@@ -141,23 +137,23 @@ data class AgentPreset(
 val DEFAULT_FIXED_ACTIONS: List<ActionButton> = listOf(
     ActionButton(
         "send", "发送", "Enter",
-        listOf(MacroStep(kind = "key", spec = "ENTER")), null, "send"
+        listOf(MacroStep(kind = "key", spec = "ENTER")), "send"
     ),
     ActionButton(
         "stop", "停止", "Esc",
-        listOf(MacroStep(kind = "key", spec = "ESC")), null, "stop"
+        listOf(MacroStep(kind = "key", spec = "ESC")), "stop"
     ),
     ActionButton(
         "undo", "撤销", "Ctrl+Z",
-        listOf(MacroStep(kind = "key", spec = "CTRL+Z")), null, "undo"
+        listOf(MacroStep(kind = "key", spec = "CTRL+Z")), "undo"
     ),
     ActionButton(
         "switch", "切窗", "Alt+Tab",
-        listOf(MacroStep(kind = "key", spec = "ALT+TAB")), null, "switch"
+        listOf(MacroStep(kind = "key", spec = "ALT+TAB")), "switch"
     )
 )
 
-/** 手机本地持久化的动作编辑（蓝牙模式下不连 PC 时也能保留自定义；WiFi 模式作离线缓存）。 */
+/** 手机本地的动作编辑缓存（离线时保留自定义，联网后通过 UpdateAction 同步到 PC）。 */
 object LocalOverrides {
     private const val PREFS = "vibemote_overrides"
 

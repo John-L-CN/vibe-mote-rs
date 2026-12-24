@@ -3,7 +3,7 @@ name = "vibemote-android"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "VibeMote Android 5.0+ 原生核心库：同步 WS 客户端、UDP 发现、PCM 分帧、HID 编码与 JNI 桥"
+description = "VibeMote Android 5.0+ 原生核心库：同步 WS 客户端、UDP 发现、PCM 分帧、蓝牙 SPP PCM 辅助与 JNI 桥"
 
 [lib]
 name = "vibemote_android"

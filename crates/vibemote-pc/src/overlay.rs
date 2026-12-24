@@ -8,7 +8,7 @@
 //! Error（红色）。隐藏时不重绘（定时器会停掉），平时零 CPU。
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -36,8 +36,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
     SystemParametersInfoW, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW,
     CS_VREDRAW, HICON, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDI_APPLICATION, MF_SEPARATOR,
-    MF_STRING, MSG, SM_CXSMICON, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
-    SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON,
+    MF_STRING, MSG, SM_CXSMICON, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    TPM_BOTTOMALIGN, TPM_RIGHTBUTTON,
     ULW_ALPHA, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
     WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -627,9 +628,21 @@ unsafe extern "system" fn wndproc(
                 }
             }
             let _ = SetTimer(Some(hwnd), TIMER_ANIM, 33, None);
-            if !IsWindowVisible(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            }
+            // NOTE (local customization 2026-12-24): 每次显示都重申一次置顶 z-order。
+            // 只在启动时 SetWindowPos(HWND_TOPMOST) 不够：后续出现的其他置顶窗口
+            // （全屏/画中画/悬浮工具等）会盖在同为 topmost 的胶囊之上，且窗口在
+            // 另一个虚拟桌面时也看不到。WM_APP_SHOW 由每次语音开始/续接触发，
+            // 这里重新置顶能把"语音正常但胶囊长时间不见、之后又自己出现"的情况救回来。
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            crate::logging::info("悬浮标志：显示");
             render_frame(hwnd);
             LRESULT(0)
         }
@@ -655,6 +668,7 @@ unsafe extern "system" fn wndproc(
         WM_APP_HIDE => {
             let _ = KillTimer(Some(hwnd), TIMER_ANIM);
             let _ = ShowWindow(hwnd, SW_HIDE);
+            crate::logging::info("悬浮标志：隐藏");
             LRESULT(0)
         }
         WM_TIMER => {
@@ -775,7 +789,7 @@ unsafe fn render_frame(hwnd: HWND) {
         SourceConstantAlpha: 255,
         AlphaFormat: AC_SRC_ALPHA as u8,
     };
-    if let Err(e) = UpdateLayeredWindow(
+    let ulw_res = UpdateLayeredWindow(
         hwnd,
         Some(res.screen_dc),
         Some(&pt_dst),
@@ -785,8 +799,19 @@ unsafe fn render_frame(hwnd: HWND) {
         COLORREF(0),
         Some(&blend),
         ULW_ALPHA,
-    ) {
-        eprintln!("[overlay] UpdateLayeredWindow 失败：{e}");
+    );
+    // NOTE (local customization 2026-12-24): 失败时写 client.log（GUI 进程的
+    // eprintln 无处可见），且只在「成功→失败」边沿记一次，避免 33ms 定时器刷屏。
+    static ULW_FAILED: AtomicBool = AtomicBool::new(false);
+    match ulw_res {
+        Err(e) => {
+            if !ULW_FAILED.swap(true, Ordering::SeqCst) {
+                crate::logging::info(&format!("悬浮标志：UpdateLayeredWindow 失败：{e}"));
+            }
+        }
+        Ok(()) => {
+            ULW_FAILED.store(false, Ordering::SeqCst);
+        }
     }
     if state == STATE_ERROR {
         let _ = KillTimer(Some(hwnd), TIMER_ANIM);

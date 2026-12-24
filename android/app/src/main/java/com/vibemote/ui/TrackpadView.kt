@@ -20,7 +20,7 @@ import kotlin.math.roundToInt
  * Apple 风格深色磨砂触控板（零 GPU 模糊，纯 Canvas 绘制）：
  * - 主区单指移动光标（非线性加速 + cursorSpeed）、轻点左键、双击第二下按住拖拽；
  * - 主区双指滚动（冻结光标）与双指轻点右键；
- * - 最右 32dp 边缘单指滚动带，与双指滚动双轨共存；
+ * - 单指边缘滚屏统一由外层共享 `ScrollStripView` 提供（与指令 / 工具页同款样式与方向逻辑）；
  * - 底部左右键区域按住即按下，支持拖拽；
  * - 滚动推至上下极值区域按住进入 60~140ms 动态连续滚动。
  */
@@ -37,14 +37,12 @@ class TrackpadView @JvmOverloads constructor(
 
     private val palette = Palette.from(context)
     private val density = resources.displayMetrics.density
-    private val edgeWidth = 32f * density
     private val bottomBand = 46f * density
     private val edgeZoneFraction = 0.22f
     private val touchSlop = 8f * density
-    private val baseScrollStep = 16f * density
     private val baseScrollStepTwoFinger = 18f * density
 
-    private enum class Mode { NONE, MOVE, EDGE_SCROLL, TWO_SCROLL, DRAG_PENDING, DRAG_LEFT, BOTTOM_LEFT, BOTTOM_RIGHT }
+    private enum class Mode { NONE, MOVE, TWO_SCROLL, DRAG_PENDING, DRAG_LEFT, BOTTOM_LEFT, BOTTOM_RIGHT }
 
     private var mode = Mode.NONE
     private var lastX = 0f
@@ -70,7 +68,7 @@ class TrackpadView @JvmOverloads constructor(
 
     private val continuousRunnable = object : Runnable {
         override fun run() {
-            if (mode != Mode.EDGE_SCROLL && mode != Mode.TWO_SCROLL) {
+            if (mode != Mode.TWO_SCROLL) {
                 stopContinuous()
                 return
             }
@@ -112,11 +110,6 @@ class TrackpadView @JvmOverloads constructor(
     private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = (palette.textTertiary and 0x00FFFFFF) or (0x24 shl 24)
     }
-    private val markPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = (palette.textTertiary and 0x00FFFFFF) or (0x99 shl 24)
-        textAlign = Paint.Align.CENTER
-        textSize = 9f * density
-    }
     private val highlightLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = (Color.WHITE and 0x00FFFFFF) or (0x18 shl 24)
         strokeWidth = density
@@ -146,26 +139,11 @@ class TrackpadView @JvmOverloads constructor(
         var y = gap / 2f
         while (y < height) {
             var x = gap / 2f
-            while (x < width - edgeWidth) {
+            while (x < width) {
                 canvas.drawCircle(x, y, dotR, dotPaint)
                 x += gap
             }
             y += gap
-        }
-
-        // 右边缘 32dp 单指滚动带
-        if (mode == Mode.EDGE_SCROLL) {
-            canvas.drawRect(width - edgeWidth, 0f, width.toFloat(), height.toFloat(), highlightPaint)
-        }
-        canvas.drawLine(width - edgeWidth, 0f, width - edgeWidth, height.toFloat(), linePaint)
-        val ecx = width - edgeWidth / 2f
-        val eTop = 26f * density
-        val eBottom = height - 26f * density
-        canvas.drawText("▲", ecx, eTop, markPaint)
-        canvas.drawText("▼", ecx, eBottom, markPaint)
-        val tickMid = (eTop + eBottom) / 2f
-        for (i in -2..2) {
-            canvas.drawCircle(ecx, tickMid + i * 9f * density, 1.1f * density, dotPaint)
         }
 
         // 底部左右键隐形点击区
@@ -175,7 +153,7 @@ class TrackpadView @JvmOverloads constructor(
         } else if (mode == Mode.BOTTOM_RIGHT) {
             canvas.drawRect(width / 2f, by, width.toFloat(), height.toFloat(), highlightPaint)
         }
-        canvas.drawLine(0f, by, (width - edgeWidth), by, linePaint)
+        canvas.drawLine(0f, by, width.toFloat(), by, linePaint)
         canvas.drawLine(width / 2f, by + 12f * density, width / 2f, height - 12f * density, linePaint)
 
         // 顶部 1dp 微高光
@@ -269,13 +247,6 @@ class TrackpadView @JvmOverloads constructor(
         accumMoveY = 0f
         accumScroll = 0f
 
-        if (event.x >= width - edgeWidth) {
-            firstTapUpTime = 0L
-            mode = Mode.EDGE_SCROLL
-            accumScroll = 0f
-            updateContinuous(event.y)
-            return
-        }
         if (event.y >= height - bottomBand) {
             firstTapUpTime = 0L
             if (event.x < width / 2f) {
@@ -334,13 +305,6 @@ class TrackpadView @JvmOverloads constructor(
                     lastX = event.x
                     lastY = event.y
                 }
-            }
-            Mode.EDGE_SCROLL -> {
-                val dy = event.y - lastY
-                lastY = event.y
-                val step = baseScrollStep / scrollSensitivity.coerceIn(0.5f, 2.5f)
-                consumeScroll(dy, step, false)
-                updateContinuous(event.y)
             }
             Mode.TWO_SCROLL -> {
                 if (event.pointerCount >= 2) {
@@ -406,9 +370,6 @@ class TrackpadView @JvmOverloads constructor(
             Mode.BOTTOM_RIGHT -> {
                 onMouseButton?.invoke("right", false)
                 performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-            }
-            Mode.EDGE_SCROLL -> {
-                if (movedPx < touchSlop) performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             }
             Mode.TWO_SCROLL -> {
                 // 双指同时抬起部分设备直接走 ACTION_UP

@@ -55,6 +55,10 @@ pub struct Snapshot {
     pub mobile_rtt_ms: Option<u32>,
     pub mobile_tokens_count: usize,
     pub mobile_locked: bool,
+    /// 当前手机连接方式：`"ws"` | `"bt_spp"` | `""`。
+    pub mobile_transport: String,
+    pub bt_server_ready: bool,
+    pub bt_server_msg: String,
     pub mobile_auto_follow: bool,
     pub active_preset: String,
     pub presets: Vec<AgentPreset>,
@@ -114,6 +118,9 @@ impl Console {
             mobile_rtt_ms: None,
             mobile_tokens_count: cfg.mobile_tokens.len(),
             mobile_locked: false,
+            mobile_transport: String::new(),
+            bt_server_ready: false,
+            bt_server_msg: "蓝牙 SPP 服务未启动".into(),
             mobile_auto_follow: cfg.auto_follow_preset,
             active_preset: cfg.active_preset.clone(),
             presets: vibemote_core::presets::builtin_presets(),
@@ -421,6 +428,12 @@ async fn handle_connection(
                 "port": port,
                 "pid": std::process::id(),
                 "agent_status": snap.agent_status,
+                "bt_server_enabled": snap.config.bt_server_enabled,
+                "bt_server_ready": snap.bt_server_ready,
+                "bt_server_msg": snap.bt_server_msg,
+                "mobile_transport": snap.mobile_transport,
+                "mobile_connected": snap.mobile_connected,
+                "mobile_client_name": snap.mobile_client_name,
             });
             if let Some(logs) = maybe_logs {
                 if let Some(obj) = payload.as_object_mut() {
@@ -548,6 +561,10 @@ async fn handle_connection(
                 "usb_host": "127.0.0.1",
                 "usb_port": 18788,
                 "usb_command": "adb reverse tcp:18788 tcp:18788",
+                "bt_server_enabled": snap.config.bt_server_enabled,
+                "bt_server_ready": snap.bt_server_ready,
+                "bt_server_msg": snap.bt_server_msg,
+                "mobile_transport": snap.mobile_transport,
                 "version": env!("CARGO_PKG_VERSION"),
             });
             write_json(&mut stream, 200, "OK", &payload).await;

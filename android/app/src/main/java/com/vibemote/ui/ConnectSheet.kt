@@ -1,6 +1,5 @@
 package com.vibemote.ui
 
-import android.os.Build
 import android.text.InputFilter
 import android.text.InputType
 import android.view.Gravity
@@ -8,24 +7,23 @@ import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
-import androidx.appcompat.app.AppCompatActivity
 import com.vibemote.R
-import com.vibemote.audio.MicStreamer
 import com.vibemote.bridge.RustCore
 import com.vibemote.transport.ConnectionPrefs
 import org.json.JSONArray
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * 配对与模式切换 Sheet：
- * - 标签 1「WiFi / USB 上位机」：UDP 自动发现局域网电脑、手动 IP:端口 + 6 位配对码、USB 一键直连；
- * - 标签 2「蓝牙免上位机」：API 28+ 展示已配对电脑列表一键连接；API 21–27 优雅提示限制并引导切回 WiFi / USB。
+ * 配对与模式切换 Sheet（WiFi / USB / 蓝牙 SPP 全部连入同一套 PC 服务端）：
+ * - 标签 1「WiFi / USB」：UDP 自动发现局域网电脑、手动 IP:端口 + 6 位配对码、USB 有线一键直连；
+ * - 标签 2「蓝牙（连服务端）」：Android 5.0+ 全系列出系统已配对电脑，6 位配对码 / 已保存 Token 一键直连；
+ *   Android 12+ 缺 `BLUETOOTH_CONNECT` 时展示授权按钮。
  */
 class ConnectSheet(
     private val activity: MainActivity,
     private val palette: Palette,
     private val onConnectWifi: (host: String, port: Int, pin: String, isUsb: Boolean) -> Unit,
-    private val onConnectBt: (address: String?) -> Unit
+    private val onConnectBt: (address: String, name: String, pin: String) -> Unit
 ) {
     private val host = createBottomSheet(activity, palette, 0.86f)
     private val tabWifi: TextView
@@ -35,6 +33,7 @@ class ConnectSheet(
     private val hostField: EditText
     private val portField: EditText
     private val pinField: EditText
+    private lateinit var btPinField: EditText
     private val resultBox: LinearLayout
     private val discoverBtn: TextView
     private val scanStatus: TextView
@@ -42,11 +41,11 @@ class ConnectSheet(
 
     init {
         val ctx = activity
-        host.container.addView(sheetTitle(ctx, palette, "连接手机"))
+        host.container.addView(sheetTitle(ctx, palette, "连接电脑"))
         host.container.addView(
             sheetHint(
                 ctx, palette,
-                "模式 A：WiFi 局域网 / USB 有线（豆包流式语音 + 12 套模板）；模式 B：Android 9+ 蓝牙 HID 免上位机键鼠。"
+                "一套 PC 服务端，双形态共存：Google TV 实体遥控器 + 手机（WiFi / USB / 蓝牙 SPP 统一接入，Android 5.0+ 全功能）。"
             )
         )
 
@@ -54,8 +53,8 @@ class ConnectSheet(
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, ctx.dpInt(14f), 0, ctx.dpInt(12f))
         }
-        tabWifi = sheetButton(ctx, palette, "WiFi / USB 上位机", "primary")
-        tabBt = sheetButton(ctx, palette, "蓝牙免上位机", "normal")
+        tabWifi = sheetButton(ctx, palette, "WiFi / USB", "primary")
+        tabBt = sheetButton(ctx, palette, "蓝牙（连服务端）", "normal")
         tabRow.addView(tabWifi, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = ctx.dpInt(8f) })
         tabRow.addView(tabBt, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         host.container.addView(tabRow)
@@ -68,7 +67,8 @@ class ConnectSheet(
         discoverBtn = sheetButton(ctx, palette, "扫描局域网电脑（UDP 18789）")
         scanStatus = sheetHint(ctx, palette, "")
         val saved = ConnectionPrefs.load(activity)
-        val savedWifi = saved?.takeIf { it.mode != "bt" && it.mode != "" }
+        val savedWifi = saved?.takeIf { it.mode == ConnectionPrefs.MODE_WIFI_USB }
+        val savedBt = saved?.takeIf { it.mode == ConnectionPrefs.MODE_BT_SPP }
         hostField = sheetField(
             ctx, palette, "电脑 IP，例如 192.168.1.20", InputType.TYPE_CLASS_TEXT,
             savedWifi?.host ?: ""
@@ -86,47 +86,70 @@ class ConnectSheet(
         )
         pinField.filters = arrayOf(InputFilter.LengthFilter(6))
 
-        // ---- 蓝牙标签页 ----
+        // ---- 蓝牙（连服务端 · SPP）标签页 ----
         val btPage = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            btPage.addView(
-                sheetHint(
-                    ctx, palette,
-                    "手机将注册为标准蓝牙 HID 复合键鼠（VibeMote Deck）。请先在系统蓝牙设置中与电脑配对，然后点选下方设备连接；电脑端无需运行上位机。\n\n语音键在蓝牙模式下发送系统听写快捷键 Win+H；中文豆包流式语音需切回 WiFi / USB 模式。"
-                )
+        btPage.addView(
+            sheetHint(
+                ctx, palette,
+                "请先在系统蓝牙与电脑配对，并启动电脑端 VibeMote。手机通过蓝牙 SPP 连入电脑端同一服务端，豆包实时语音、字幕、触控板、常用工具与 12 套模板全部可用。"
             )
+        )
+        val savedToken = ConnectionPrefs.token(activity)
+        btPinField = sheetField(
+            ctx, palette,
+            if (savedToken.isNotEmpty()) "已授权可留空直连（重新输入 6 位配对码可重新授权）"
+            else "6 位配对码（电脑端「手机遥控」页查看）",
+            InputType.TYPE_CLASS_NUMBER,
+            savedBt?.pin ?: ""
+        )
+        btPinField.filters = arrayOf(InputFilter.LengthFilter(6))
+        btPage.addView(
+            btPinField,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                .apply { topMargin = ctx.dpInt(10f) }
+        )
+        if (!activity.btPermissionGranted()) {
+            btPage.addView(
+                sheetHint(ctx, palette, "Android 12+ 需要「附近的设备 / 蓝牙连接」权限才能读取已配对电脑并建立连接。"),
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    .apply { topMargin = ctx.dpInt(12f) }
+            )
+            val grant = sheetButton(ctx, palette, "授予蓝牙权限", "primary")
+            grant.setOnClickListener { activity.requestBtPermissionForSheet() }
+            btPage.addView(
+                grant,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    .apply { topMargin = ctx.dpInt(10f) }
+            )
+        } else {
             val pairs = activity.pairedBtDevices()
             if (pairs.isEmpty()) {
-                val none = sheetHint(ctx, palette, "尚未发现已配对的电脑（请先在系统蓝牙中配对）")
-                btPage.addView(none, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = ctx.dpInt(12f) })
+                btPage.addView(
+                    sheetHint(ctx, palette, "尚未发现已配对的电脑（请先在系统蓝牙中与电脑配对）"),
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                        .apply { topMargin = ctx.dpInt(12f) }
+                )
             } else {
-                val label = sheetLabel(ctx, palette, "已配对电脑（点选一键连接）")
-                btPage.addView(label, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = ctx.dpInt(14f) })
+                btPage.addView(
+                    sheetLabel(ctx, palette, "已配对电脑（点选一键连接）"),
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                        .apply { topMargin = ctx.dpInt(14f) }
+                )
                 for ((name, address) in pairs) {
                     val row = sheetButton(ctx, palette, "$name  ·  $address")
-                    row.setOnClickListener {
-                        host.dialog.dismiss()
-                        onConnectBt(address)
-                    }
-                    btPage.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = ctx.dpInt(8f) })
+                    row.setOnClickListener { submitBt(address, name) }
+                    btPage.addView(
+                        row,
+                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                            .apply { topMargin = ctx.dpInt(8f) }
+                    )
                 }
-            }
-            val connectDefault = sheetButton(ctx, palette, "连接蓝牙 HID（自动选首个已配对电脑）", "primary")
-            connectDefault.setOnClickListener {
-                host.dialog.dismiss()
-                onConnectBt(null)
-            }
-            btPage.addView(connectDefault, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = ctx.dpInt(14f) })
-        } else {
-            btPage.addView(
-                sheetHint(
-                    ctx, palette,
-                    "当前系统为 Android ${Build.VERSION.RELEASE}（API ${Build.VERSION.SDK_INT}）。系统蓝牙 HID 外设接口需要 Android 9+（API 28+），本机请使用 WiFi 或 USB 有线模式，功能同样完整。"
+                btPage.addView(
+                    sheetHint(ctx, palette, "连接期间电脑端需保持运行 VibeMote 且蓝牙 SPP 服务端开关开启（「手机遥控」页）。"),
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                        .apply { topMargin = ctx.dpInt(10f) }
                 )
-            )
-            val back = sheetButton(ctx, palette, "切回 WiFi / USB", "primary")
-            back.setOnClickListener { switchTab(0) }
-            btPage.addView(back, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = ctx.dpInt(16f) })
+            }
         }
 
         // ---- 组装 WiFi 标签页 ----
@@ -210,6 +233,20 @@ class ConnectSheet(
         }
         host.dialog.dismiss()
         onConnectWifi(targetHost, targetPort, pin, isUsb)
+    }
+
+    private fun submitBt(address: String, name: String) {
+        val pin = btPinField.text.toString().trim()
+        if (pin.isEmpty() && ConnectionPrefs.token(activity).isEmpty()) {
+            activity.toast("请填写电脑端显示的 6 位配对码")
+            return
+        }
+        if (pin.isNotEmpty() && (pin.length != 6 || !pin.all { it.isDigit() })) {
+            activity.toast("配对码应为 6 位数字")
+            return
+        }
+        host.dialog.dismiss()
+        onConnectBt(address, name, pin)
     }
 
     private fun startDiscovery() {

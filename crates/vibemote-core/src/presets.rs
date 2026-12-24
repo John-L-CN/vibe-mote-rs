@@ -2,7 +2,7 @@
 //!
 //! 所有动作都表示成与平台无关的 [`MacroStep`]：
 //! - PC 端交给 `keys::execute_macro_steps` 用 `SendInput` 执行；
-//! - Android 蓝牙 HID 模式交给 `hid::encode_macro_steps` 编码成标准 USB HID 报告。
+//! - Android 端通过统一客户端协议（WiFi / USB / 蓝牙 SPP）交由 PC 服务端执行本机动作。
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -13,7 +13,7 @@ use serde_json::Value;
 pub enum MacroStep {
     /// 快捷键组合，如 `"CTRL+ENTER"`、`"CTRL+`"`、`"WIN+D"`。
     Key { spec: String },
-    /// 纯文本（蓝牙 HID 模式仅支持 ASCII）。
+    /// 纯文本（逐字输入，支持中文等任意 Unicode 文本）。
     Text { value: String },
     /// 滚轮格数（正数向上）。
     Scroll { delta: i32 },
@@ -29,9 +29,6 @@ pub struct ActionButton {
     pub shortcut: String,
     #[serde(default)]
     pub steps: Vec<MacroStep>,
-    /// 蓝牙 HID 模式下，当文本宏包含中文等非 ASCII 字符时的键位降级方案。
-    #[serde(default)]
-    pub hid_fallback: Option<String>,
     /// 图标名（Android VectorDrawable 映射用）。
     #[serde(default)]
     pub icon: Option<String>,
@@ -44,7 +41,6 @@ impl ActionButton {
             label: label.into(),
             shortcut: shortcut.into(),
             steps: vec![MacroStep::Key { spec: spec.into() }],
-            hid_fallback: None,
             icon: Some(icon.into()),
         }
     }
@@ -60,7 +56,6 @@ impl ActionButton {
                     spec: "ENTER".into(),
                 },
             ],
-            hid_fallback: None,
             icon: Some(icon.into()),
         }
     }
@@ -197,7 +192,7 @@ pub fn builtin_presets() -> Vec<AgentPreset> {
             "DeepSeek Harness",
             "DeepSeek Harness / DSH",
             &["deepseek-harness.exe", "dsh.exe"],
-            &["DeepSeek Harness", "DeepSeekRuntime", "DeepSeek", "deepseek-harness"],
+            &["DeepSeek Harness", "DeepSeekRuntime", "DeepSeek", "deepseek-harness", "DSH"],
             vec![
                 A::text_enter("compact", "压缩上下文", "/compact", "compact"),
                 A::text_enter("clear", "清空会话", "/clear", "clear"),
@@ -537,6 +532,33 @@ mod tests {
     }
 
     #[test]
+    fn matches_web_browser_titles_for_dsh_and_antigravity() {
+        let presets = builtin_presets();
+        // 网页版 DeepSeekRuntime（浏览器标签 / 本地构建标题）
+        assert_eq!(
+            match_preset(&presets, "msedge.exe", "DeepSeekRuntime - Microsoft Edge"),
+            Some("deepseek_harness")
+        );
+        assert_eq!(
+            match_preset(
+                &presets,
+                "msedge.exe",
+                "v0.0.3任务单已写入 — DSH 本地构建 和另外 10 个页面 - 个人 - Microsoft Edge"
+            ),
+            Some("deepseek_harness")
+        );
+        // 网页版 Antigravity
+        assert_eq!(
+            match_preset(
+                &presets,
+                "msedge.exe",
+                "Google Antigravity 和另外 8 个页面 - 个人 - Microsoft Edge"
+            ),
+            Some("antigravity")
+        );
+    }
+
+    #[test]
     fn find_action_locates_fixed_and_context_actions() {
         let presets = builtin_presets();
         let fixed = fixed_actions();
@@ -572,7 +594,7 @@ mod tests {
                 "match_title_keywords": [],
                 "context_actions": [
                     {"id": "go", "label": "Go", "shortcut": "Enter",
-                     "steps": [{"kind": "key", "spec": "ENTER"}], "hid_fallback": "ENTER"}
+                     "steps": [{"kind": "key", "spec": "ENTER"}]}
                 ]
             }
         ]"#;
@@ -585,7 +607,12 @@ mod tests {
         // 未覆盖的匹配规则保留
         assert!(cursor.match_processes.iter().any(|s| s == "Cursor.exe"));
         let custom = find_preset(&merged, "my_agent").unwrap();
-        assert_eq!(custom.context_actions[0].hid_fallback.as_deref(), Some("ENTER"));
+        assert_eq!(
+            custom.context_actions[0].steps,
+            vec![MacroStep::Key {
+                spec: "ENTER".into()
+            }]
+        );
         assert_eq!(
             match_preset(&merged, "my-agent.exe", ""),
             Some("my_agent")

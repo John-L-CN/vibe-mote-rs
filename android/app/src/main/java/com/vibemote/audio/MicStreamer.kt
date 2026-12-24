@@ -9,11 +9,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 16 kHz 单声道 PCM16 实时录音：优先 `VOICE_RECOGNITION` 音源，失败自动降级 `MIC`。
- * 每次读满 640B（20 ms）即送 `RustCore.nativeFeedPcm16`，并回传当前 RMS 电平给波形。
+ * 每次读满 640B（20 ms）即交给 `feed`（默认送 `RustCore.nativeFeedPcm16` 走 WiFi/USB 同步 WS；
+ * 蓝牙 SPP 传入自定义 feed，经 `RustCore.sppPcmFeed` 切帧后发二进制帧），并回传当前 RMS 电平给波形。
  */
 class MicStreamer(
     private val onLevel: (Float) -> Unit,
-    private val onError: (String) -> Unit = {}
+    private val onError: (String) -> Unit = {},
+    private val feed: (ByteArray) -> Float = { pcm ->
+        try { RustCore.nativeFeedPcm16(pcm) } catch (_: Throwable) { 0f }
+    }
 ) {
     companion object {
         const val SAMPLE_RATE = 16000
@@ -57,7 +61,7 @@ class MicStreamer(
                 ?: createRecord(MediaRecorder.AudioSource.MIC)
             if (rec == null) {
                 running.set(false)
-                onError("麦克风初始化失败（可能被其他应用占用或系统限制）")
+                onError("麦克风初始化失败（可能被其他应用占用、设备无音频输入，或系统未允许麦克风访问）")
                 return@Thread
             }
             record = rec
@@ -82,7 +86,7 @@ class MicStreamer(
                     if (read > 0) {
                         val pcm = if (read == CHUNK_BYTES) buf.copyOf() else buf.copyOf(read)
                         val level = try {
-                            RustCore.nativeFeedPcm16(pcm)
+                            feed(pcm)
                         } catch (_: Throwable) {
                             0f
                         }

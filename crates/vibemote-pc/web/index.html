@@ -413,7 +413,8 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
           <div class="card">
             <div class="card-title">运行状态</div>
             <div class="rows">
-              <div class="srow"><span class="k">遥控器</span><span class="v" id="rConn">—</span></div>
+              <div class="srow"><span class="k">实体遥控器</span><span class="v" id="rConn">—</span></div>
+              <div class="srow"><span class="k">手机遥控</span><span class="v" id="rMobile">—</span></div>
               <div class="srow"><span class="k">按键通道</span><span class="v" id="rKeys">—</span></div>
               <div class="srow"><span class="k">蓝牙地址</span><span class="v tabnum" id="rAddr">—</span></div>
               <div class="srow"><span class="k">当前阶段</span><span class="v" id="rPhase">—</span></div>
@@ -603,7 +604,7 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
       <section class="page" id="page-mobile" hidden>
         <div class="grid">
           <div class="card">
-            <div class="card-title">手机遥控 · 局域网 / USB</div>
+            <div class="card-title">手机遥控 · WiFi / USB / 蓝牙 SPP</div>
             <div class="field" style="margin-top:12px">
               <label>局域网地址（WebSocket 端口 <span id="mPort" class="tabnum">18788</span>）</label>
               <div class="row" id="mAddrs" style="flex-wrap:wrap;gap:8px;align-items:center"></div>
@@ -621,6 +622,10 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
               <button class="btn danger" id="btnRevokeTokens" type="button">清空已授权设备</button>
               <span class="hint" id="mTokens" style="margin:0">已授权设备：0</span>
             </div>
+            <div class="field" style="margin-top:14px">
+              <label class="switch"><input type="checkbox" id="btServerEnabled"><span>蓝牙 SPP 服务端（Android 5.0+ 蓝牙连入同一服务端）</span></label>
+              <div class="hint" id="btServerMsg">—</div>
+            </div>
           </div>
 
           <div class="card">
@@ -632,6 +637,7 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
             <div class="hint">手机开启 USB 调试并连接电脑后执行上面命令，在手机 App 的「USB 有线直连」中一键连接 <code>127.0.0.1:18788</code>。</div>
             <div class="rows" style="margin-top:12px">
               <div class="srow"><span class="k">手机连接状态</span><span class="v" id="mConn">—</span></div>
+              <div class="srow"><span class="k">连接方式</span><span class="v" id="mTransport">—</span></div>
               <div class="srow"><span class="k">已连手机</span><span class="v" id="mClient">—</span></div>
               <div class="srow"><span class="k">延迟</span><span class="v tabnum" id="mRtt">—</span></div>
               <div class="srow"><span class="k">当前 Agent 模板</span><span class="v" id="mActivePreset">—</span></div>
@@ -1014,6 +1020,7 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
       mobile_port: baseCfg.mobile_port || 18788,
       mobile_pin: baseCfg.mobile_pin || '',
       mobile_tokens: Array.isArray(baseCfg.mobile_tokens) ? baseCfg.mobile_tokens : [],
+      bt_server_enabled: baseCfg.bt_server_enabled !== false,
       auto_follow_preset: baseCfg.auto_follow_preset !== false,
       active_preset: baseCfg.active_preset || 'cursor'
     };
@@ -1035,6 +1042,7 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
     el('agc').checked = !!c.agc;
     syncGainState();
     el('overlay').checked = !!c.overlay;
+    if (el('btServerEnabled')) el('btServerEnabled').checked = c.bt_server_enabled !== false;
     el('keys_enabled').checked = c.keys_enabled !== false;
     var km = c.key_map || {};
     KEY_DEFS.forEach(function(item){
@@ -1107,6 +1115,15 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
       (M.connected ? '已连接' : '等待手机连接')
     ));
     el('mClient').textContent = M.connected ? (M.client_name || 'Android') : '—';
+    el('mTransport').textContent = !M.connected ? '—' : (M.mobile_transport === 'bt_spp' ? '蓝牙 SPP' : (M.mobile_transport === 'ws' ? 'WiFi / USB' : '—'));
+    if (document.activeElement !== el('btServerEnabled')) el('btServerEnabled').checked = M.bt_server_enabled !== false;
+    var btMsg = el('btServerMsg');
+    if (btMsg) {
+      var btState = M.bt_server_enabled === false
+        ? '○ 蓝牙 SPP 服务端已禁用（bt_server_enabled=false）'
+        : (M.bt_server_ready ? '● 蓝牙 SPP 服务端已就绪：' : '○ 蓝牙 SPP 服务端未就绪：') + (M.bt_server_msg || '');
+      btMsg.textContent = btState + '。请先在 Windows 蓝牙中与手机配对，再在手机 App「蓝牙（连服务端）」一键直连；豆包语音、字幕、触控板、模板与 WiFi/USB 完全一致。';
+    }
     el('mRtt').textContent = (M.rtt_ms != null) ? (M.rtt_ms + ' ms') : '—';
     var presets = Array.isArray(M.presets) ? M.presets : [];
     var activeName = M.active_preset || '';
@@ -1224,6 +1241,24 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
       refresh();
     }).catch(function(e){ toast(e.message, true); });
   });
+  el('btServerEnabled').addEventListener('change', function(){
+    if (!S || !S.config) {
+      toast('配置尚未加载完成，请稍后重试', true);
+      refreshMobile();
+      return;
+    }
+    var cfg = JSON.parse(JSON.stringify(S.config));
+    cfg.bt_server_enabled = el('btServerEnabled').checked;
+    api('/api/config', { method: 'POST', body: JSON.stringify(cfg) }).then(function(){
+      dirty = false;
+      toast('蓝牙 SPP 服务端已' + (cfg.bt_server_enabled ? '开启' : '关闭'));
+      refreshMobile();
+      refresh();
+    }).catch(function(e){
+      toast(e.message, true);
+      refreshMobile();
+    });
+  });
   el('btnResetPresets').addEventListener('click', function(){
     api('/api/presets/reset', { method: 'POST', body: '' }).then(function(){
       toast('已恢复内置 12 套默认模板');
@@ -1304,6 +1339,21 @@ input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;
     dot.className = 'dot ' + (S.connected ? 'ok' : 'bad');
     conn.appendChild(dot);
     conn.appendChild(document.createTextNode(S.connected ? '已连接' : (S.remote_msg ? '未连接：' + S.remote_msg : '未连接')));
+
+    /* 手机遥控状态行（含连接方式） */
+    var rm = $('#rMobile');
+    if (rm) {
+      rm.innerHTML = '';
+      var mdot = document.createElement('span');
+      mdot.className = 'dot ' + (S.mobile_connected ? 'ok' : '');
+      rm.appendChild(mdot);
+      var mHow = S.mobile_transport === 'bt_spp' ? '蓝牙 SPP' : (S.mobile_transport === 'ws' ? 'WiFi / USB' : '');
+      rm.appendChild(document.createTextNode(
+        S.mobile_connected
+          ? ('已连接' + (mHow ? ' · ' + mHow : '') + (S.mobile_client_name ? ' · ' + S.mobile_client_name : ''))
+          : '未连接'
+      ));
+    }
 
     var rk = $('#rKeys');
     if (rk) {

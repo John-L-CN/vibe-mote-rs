@@ -9,15 +9,14 @@ import com.vibemote.R
  * 长按动态 Bento 卡片后的轻编辑 Sheet：修改显示名称、快捷键、文本宏。
  * - 文本宏非空：先输入该文本再回车；
  * - 文本宏留空：发送上方快捷键（单步 Key）。
- * 保存后 WiFi/USB 模式通过 `ClientMsg::UpdateAction` 写回 PC `presets.json`；
- * 蓝牙模式持久化到本机 SharedPreferences。
+ * 保存后通过 `ClientMsg::UpdateAction` 写回 PC `presets.json`（WiFi / USB / 蓝牙 SPP 一致），
+ * 同时保留本机 LocalOverrides 离线缓存。
  */
 class EditActionSheet(
     private val activity: MainActivity,
     private val palette: Palette,
     private val presetId: String,
     private val action: ActionButton,
-    private val btMode: Boolean,
     private val onSaveAction: (String, ActionButton) -> Unit
 ) {
     private val host = createBottomSheet(activity, palette, 0.72f)
@@ -50,10 +49,7 @@ class EditActionSheet(
         host.container.addView(
             sheetHint(
                 ctx, palette,
-                "文本宏非空时：先输入文本再发送 Enter；留空则只发送快捷键。${
-                    if (btMode) "蓝牙 HID 模式仅支持 ASCII 文本宏，中文文本宏请使用 WiFi / USB 模式。"
-                    else "修改会通过 ClientMsg::UpdateAction 同步写回电脑端 presets.json。"
-                }"
+                "文本宏非空时：先输入文本再发送 Enter；留空则只发送快捷键。修改会通过 ClientMsg::UpdateAction 同步写回电脑端 presets.json。"
             ),
             LinearLayout.LayoutParams(lp).apply { topMargin = ctx.dpInt(8f) }
         )
@@ -74,8 +70,7 @@ class EditActionSheet(
             val updated = action.copy(
                 label = newLabel,
                 shortcut = newShortcut,
-                steps = newSteps,
-                hidFallback = action.hidFallback
+                steps = newSteps
             )
             host.dialog.dismiss()
             onSaveAction(presetId, updated)

@@ -2,7 +2,7 @@
 
 //! VibeMote RS —— 双形态遥控器：
 //! - Google TV / Chromecast 蓝牙遥控器 → 豆包输入法 ASR 直连（ATVV/ADPCM）；
-//! - Android 5.0+ 旧手机作为 Vibe Coding 遥控器（局域网/USB WebSocket + 蓝牙 HID 免上位机）。
+//! - Android 5.0+ 手机作为 Vibe Coding 遥控器（WiFi / USB WebSocket 与蓝牙 SPP 统一接入本机服务端）。
 //!
 //! 长按语音键：
 //!   遥控器/手机麦克风 → 16k PCM → 豆包 ASR WebSocket
@@ -15,6 +15,7 @@
 //! 前景窗口自动跟随、ASR/润色/上屏/悬浮窗状态机全部共用同一套入口（on_voice_* / on_macro / on_scroll）。
 
 mod audio;
+mod bt_server;
 mod config;
 mod console;
 mod doubao;
@@ -71,6 +72,60 @@ fn unix_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// 语音输入源：实体遥控器与手机端严格隔离，互不掐断、互不串音。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoiceSource {
+    Remote,
+    Mobile,
+}
+
+/// 异源语音正在活跃或排队时，新的按下必须被忽略（双端互不掐断）。
+fn is_foreign_voice_start(
+    voice_source: Option<VoiceSource>,
+    pending_source: Option<VoiceSource>,
+    source: VoiceSource,
+) -> bool {
+    voice_source.map(|cur| cur != source).unwrap_or(false)
+        || pending_source.map(|p| p != source).unwrap_or(false)
+}
+
+/// 异源松手事件必须被忽略：只允许结束同源活跃会话。
+fn is_foreign_voice_end(
+    active: bool,
+    voice_source: Option<VoiceSource>,
+    source: VoiceSource,
+) -> bool {
+    active && voice_source.is_some() && voice_source != Some(source)
+}
+
+/// 手机端语音活跃（或手机段排队中）时忽略遥控器音频，绝不串音。
+fn remote_audio_ignored(
+    voice_source: Option<VoiceSource>,
+    pending_source: Option<VoiceSource>,
+) -> bool {
+    voice_source == Some(VoiceSource::Mobile)
+        || (voice_source.is_none() && pending_source == Some(VoiceSource::Mobile))
+}
+
+/// 遥控器语音活跃（或遥控器段排队中）时忽略手机 PCM，绝不串音。
+fn mobile_pcm_ignored(
+    voice_source: Option<VoiceSource>,
+    pending_source: Option<VoiceSource>,
+) -> bool {
+    voice_source == Some(VoiceSource::Remote)
+        || (voice_source.is_none() && pending_source == Some(VoiceSource::Remote))
+}
+
+/// 当前语音 / 会话是否属于指定输入源（断线收尾判定用）。
+fn source_owns_voice(voice_source: Option<VoiceSource>, source: VoiceSource) -> bool {
+    voice_source == Some(source)
+}
+
+/// 排队段是否属于指定输入源（断线仅清同源 pending）。
+fn pending_belongs_to(pending_source: Option<VoiceSource>, source: VoiceSource) -> bool {
+    pending_source == Some(source)
+}
+
 /// 上一段还在收尾（识别/润色）时新按下的语音键：先把这段的音频缓存下来，
 /// 等上一段最终文字上屏后再开新会话，避免把上一段的尾巴直接取消掉。
 struct PendingPress {
@@ -78,6 +133,7 @@ struct PendingPress {
     released: bool,
     release_at: Option<Instant>,
     flushed: bool,
+    source: VoiceSource,
 }
 
 enum AsrEvent {
@@ -336,9 +392,15 @@ struct DaemonState {
     pending: Option<PendingPress>,
     held_scroll: Option<(&'static str, String, Instant)>,
     running: bool,
-    // ---- 手机端（WiFi / USB）----
+    /// 当前活跃 / 排队语音的输入源（空闲时为 None）。
+    voice_source: Option<VoiceSource>,
+    // ---- 手机端（WiFi / USB / 蓝牙 SPP）----
     mobile: Option<server::MobileServer>,
+    broadcaster: Option<server::MobileBroadcaster>,
+    bt: Option<bt_server::BtSppServer>,
     mobile_connected: bool,
+    /// 当前手机连接方式：`"ws"`（WiFi / USB）或 `"bt_spp"`（蓝牙串口）。
+    mobile_transport: String,
     mobile_client_id: Option<u64>,
     mobile_client_name: String,
     mobile_locked: bool,
@@ -372,7 +434,8 @@ impl DaemonState {
     }
 
     /// 空状态下开始一段全新的语音会话（遥控器按下 / 手机 VoiceStart 共用）。
-    fn begin_fresh_session(&mut self) {
+    fn begin_fresh_session(&mut self, source: VoiceSource) {
+        self.voice_source = Some(source);
         self.error_hide_at = None;
         self.release_at = None;
         self.finish_started_at = None;
@@ -403,13 +466,28 @@ impl DaemonState {
     }
 
     /// 统一语音开始入口（Google TV 遥控器状态帧 0x04 / 手机 ClientMsg::VoiceStart）。
-    pub fn on_voice_start(&mut self) {
+    pub fn on_voice_start(&mut self, source: VoiceSource) {
+        // 异源语音进行中（活跃或排队）：忽略新按下，绝不掐断对方会话
+        if is_foreign_voice_start(
+            self.voice_source,
+            self.pending.as_ref().map(|p| p.source),
+            source,
+        ) {
+            logging::info(match source {
+                VoiceSource::Remote => "语音：忽略遥控器按下（手机端语音进行中）",
+                VoiceSource::Mobile => "语音：忽略手机按下（实体遥控器语音进行中）",
+            });
+            return;
+        }
         if self.current.is_none() && self.pending.is_none() {
-            self.begin_fresh_session();
+            self.begin_fresh_session(source);
             logging::info("语音：▼ 开始（按住说话）");
             return;
         }
         if let Some(p) = self.pending.as_mut() {
+            if p.source != source {
+                return;
+            }
             // 排队段处于 release_at 宽限期内且在 80ms 回弹防抖内，忽略抖动；否则按重按处理
             if p.release_at
                 .map(|t| t.elapsed() < PRESS_BOUNCE_GUARD)
@@ -450,13 +528,18 @@ impl DaemonState {
             released: false,
             release_at: None,
             flushed: false,
+            source,
         });
         logging::info("语音：新按下已排队，上一段收尾后立即开始");
     }
 
     /// 统一语音松开入口（遥控器状态帧 0x00 / 手机 ClientMsg::VoiceEnd）。
-    pub fn on_voice_end(&mut self) {
-        if self.active && self.release_at.is_none() {
+    pub fn on_voice_end(&mut self, source: VoiceSource) {
+        // 异源松手事件忽略：只处理同源活跃会话，绝不提前结束对方会话
+        if is_foreign_voice_end(self.active, self.voice_source, source) {
+            return;
+        }
+        if self.active && source_owns_voice(self.voice_source, source) && self.release_at.is_none() {
             // 不立刻 finish：再收 180ms 尾巴音频，防止最后几帧被切掉
             logging::info("语音：▲ 松开（开始校验 / 二次纠错）");
             self.release_at = Some(Instant::now());
@@ -467,15 +550,28 @@ impl DaemonState {
                 c.update(|s| s.phase = "polishing".into());
             }
         } else if let Some(p) = self.pending.as_mut() {
-            if !p.released && p.release_at.is_none() {
+            if p.source == source && !p.released && p.release_at.is_none() {
                 p.release_at = Some(Instant::now());
                 logging::info("语音：▲ 松开（排队段收尾宽限中，等上一段完成后一起识别）");
             }
         }
     }
 
-    /// 统一取消入口（托盘 / 控制台强制结束 / 手机 ClientMsg::VoiceCancel）。
-    pub fn on_voice_cancel(&mut self) {
+    /// 统一取消入口（托盘 / 控制台强制结束传 None；手机 ClientMsg::VoiceCancel 传 Some(Mobile)）。
+    /// `only_source = Some(src)` 时仅在当前语音属于该源时取消，绝不误伤另一端正在进行的语音。
+    pub fn on_voice_cancel(&mut self, only_source: Option<VoiceSource>) {
+        if let Some(src) = only_source {
+            let active_same = source_owns_voice(self.voice_source, src)
+                && (self.active || self.current.is_some() || self.pending.is_some());
+            let pending_same = pending_belongs_to(
+                self.pending.as_ref().map(|p| p.source),
+                src,
+            );
+            if !active_same && !pending_same {
+                logging::info("语音：忽略异源取消事件");
+                return;
+            }
+        }
         let had_session = self.active || self.current.is_some() || self.pending.is_some();
         self.active = false;
         if let Some(old) = self.current.take() {
@@ -486,6 +582,7 @@ impl DaemonState {
         self.last_partial_sent.clear();
         self.current_gen = self.current_gen.wrapping_add(1);
         self.pending = None;
+        self.voice_source = None;
         self.release_at = None;
         self.last_audio_at = None;
         self.empty_restarts = 0;
@@ -510,9 +607,13 @@ impl DaemonState {
         }
     }
 
-    /// 手机端 16 kHz PCM16 输入入口（WiFi / USB）。
+    /// 手机端 16 kHz PCM16 输入入口（WiFi / USB / 蓝牙 SPP 共用）。
     pub fn on_voice_pcm(&mut self, pcm16: &[u8]) {
         if pcm16.is_empty() {
+            return;
+        }
+        // 遥控器语音进行中（或遥控器段排队中）忽略手机 PCM，绝不串音
+        if mobile_pcm_ignored(self.voice_source, self.pending.as_ref().map(|p| p.source)) {
             return;
         }
         self.last_audio_at = Some(Instant::now());
@@ -522,6 +623,10 @@ impl DaemonState {
     }
 
     fn on_remote_audio(&mut self, bytes: &[u8]) {
+        // 手机语音进行中（或手机段排队中）忽略遥控器 ADPCM 音频，绝不串音
+        if remote_audio_ignored(self.voice_source, self.pending.as_ref().map(|p| p.source)) {
+            return;
+        }
         self.last_audio_at = Some(Instant::now());
         let chunks = self.pipeline.feed_adpcm(bytes);
         let level = self.pipeline.level();
@@ -568,7 +673,7 @@ impl DaemonState {
         keys::execute_macro_steps(steps, &self.typer_worker);
     }
 
-    /// 统一直达滚轮入口（手机 Scroll / HID 对齐）。
+    /// 统一直达滚轮入口（手机 Scroll 与滚轮对齐）。
     pub fn on_scroll(&mut self, delta: i32) {
         if keys::trigger_scroll_delta(delta) {
             logging::info(&format!("滚轮：{delta:+} 格"));
@@ -643,7 +748,9 @@ impl DaemonState {
         p.release_at = None;
     }
 
-    fn handle_done(&mut self, gen: u64, result: StreamResult) {
+    /// `keep_overlay`：本段结束后马上还会续接（仍按住自动续听 / 已排队的新按下），
+    /// 此时不要把悬浮胶囊先隐藏再显示，避免"标志不见了一下又恢复"的闪烁。
+    fn handle_done(&mut self, gen: u64, result: StreamResult, keep_overlay: bool) {
         let StreamResult {
             raw: _,
             final_text,
@@ -704,7 +811,7 @@ impl DaemonState {
                 });
             }
         }
-        if self.cfg.overlay {
+        if self.cfg.overlay && !keep_overlay && self.pending.is_none() {
             self.overlay.hide();
         }
     }
@@ -716,7 +823,7 @@ impl DaemonState {
             TrayStatus::Listening
         } else if self.current.is_some() {
             TrayStatus::Polishing
-        } else if self.connected {
+        } else if self.connected || self.mobile_connected {
             TrayStatus::Ready
         } else {
             TrayStatus::Disconnected
@@ -757,6 +864,8 @@ impl DaemonState {
         let mobile_client_name = self.mobile_client_name.clone();
         let mobile_rtt_ms = self.mobile_rtt_ms;
         let mobile_locked = self.mobile_locked;
+        let mobile_transport = self.mobile_transport.clone();
+        let (bt_server_ready, bt_server_msg) = bt_server::bt_status();
         c.update(move |s| {
             s.config = cfg;
             s.mobile_enabled = s.config.mobile_enabled;
@@ -770,14 +879,17 @@ impl DaemonState {
             s.mobile_auto_follow = s.config.auto_follow_preset;
             s.active_preset = s.config.active_preset.clone();
             s.presets = presets;
+            s.mobile_transport = mobile_transport;
+            s.bt_server_ready = bt_server_ready;
+            s.bt_server_msg = bt_server_msg;
         });
     }
 
     fn sync_mobile_state(&mut self, force: bool) {
-        let Some(srv) = self.mobile.as_ref() else {
+        let Some(broadcaster) = self.broadcaster.as_ref() else {
             return;
         };
-        let broadcaster = srv.broadcaster.clone();
+        let broadcaster = broadcaster.clone();
         if !broadcaster.is_connected() {
             return;
         }
@@ -817,8 +929,8 @@ impl DaemonState {
     }
 
     fn push_preset_changed(&self, preset_id: &str, reason: &str, window_title: &str) {
-        if let Some(srv) = &self.mobile {
-            let _ = srv.broadcaster.send(ServerMsg::PresetChanged {
+        if let Some(b) = &self.broadcaster {
+            let _ = b.send(ServerMsg::PresetChanged {
                 preset_id: preset_id.to_string(),
                 reason: reason.to_string(),
                 window_title: window_title.to_string(),
@@ -827,47 +939,63 @@ impl DaemonState {
     }
 
     fn push_presets_updated(&self) {
-        if let Some(srv) = &self.mobile {
-            let _ = srv.broadcaster.send(ServerMsg::PresetsUpdated {
+        if let Some(b) = &self.broadcaster {
+            let _ = b.send(ServerMsg::PresetsUpdated {
                 presets: self.presets.clone(),
             });
         }
     }
 
-    /// 启动 / 重启手机 WebSocket 服务端（配置变更或首次启动时调用）。
+    /// 启动 / 重启手机遥控服务端（WiFi/USB WebSocket 与蓝牙 SPP 共用同一份 Shared）。
     fn restart_mobile_server(&mut self) {
+        if let Some(old_bt) = self.bt.take() {
+            old_bt.stop();
+        }
         if let Some(old) = self.mobile.take() {
             old.stop();
         }
+        self.broadcaster = None;
         self.mobile_connected = false;
         self.mobile_client_id = None;
         self.mobile_client_name.clear();
+        self.mobile_transport.clear();
         self.mobile_locked = false;
         self.mobile_rtt_ms = None;
-        if self.cfg.mobile_enabled {
+        if self.cfg.mobile_enabled || self.cfg.bt_server_enabled {
             let tx = self.app_tx.clone();
             let ctx = self.welcome_ctx();
-            match server::MobileServer::start(
-                self.cfg.mobile_port,
+            let shared = server::Shared::new(
                 self.cfg.mobile_pin.clone(),
                 self.cfg.mobile_tokens.clone(),
                 ctx,
                 Arc::new(move |ev| {
                     let _ = tx.send(AppEvent::Mobile(ev));
                 }),
-            ) {
-                Some(s) => {
-                    logging::info(&format!(
-                        "手机遥控服务已启动：ws://0.0.0.0:{}（UDP 发现 {}）",
-                        s.port,
-                        vibemote_core::protocol::DISCOVER_PORT
-                    ));
-                    self.mobile = Some(s);
+            );
+            self.broadcaster = Some(server::MobileBroadcaster::from_shared(Arc::clone(&shared)));
+            if self.cfg.mobile_enabled {
+                match server::MobileServer::start_with_shared(Arc::clone(&shared), self.cfg.mobile_port)
+                {
+                    Some(s) => {
+                        logging::info(&format!(
+                            "手机遥控 WebSocket 服务已启动：ws://0.0.0.0:{}（UDP 发现 {}）",
+                            s.port,
+                            vibemote_core::protocol::DISCOVER_PORT
+                        ));
+                        self.mobile = Some(s);
+                    }
+                    None => logging::info("手机遥控服务启动失败（端口均被占用）"),
                 }
-                None => logging::info("手机遥控服务启动失败（端口均被占用）"),
+            } else {
+                logging::info("手机遥控 WebSocket 服务已禁用（mobile_enabled=false）");
+            }
+            if self.cfg.bt_server_enabled {
+                self.bt = Some(bt_server::BtSppServer::start(shared));
+            } else {
+                logging::info("蓝牙 SPP 服务端已禁用（bt_server_enabled=false）");
             }
         } else {
-            logging::info("手机遥控服务已禁用（mobile_enabled=false）");
+            logging::info("手机遥控 WebSocket 与蓝牙 SPP 服务均已禁用");
         }
         self.update_mobile_watch_active();
         self.sync_console_all();
@@ -896,8 +1024,8 @@ impl DaemonState {
             logging::info(&format!("当前 Agent 模板：{pid}（{reason}）"));
         }
         self.push_preset_changed(pid, reason, window_title);
-        if let Some(srv) = &self.mobile {
-            srv.broadcaster.update_welcome(self.welcome_ctx());
+        if let Some(b) = &self.broadcaster {
+            b.update_welcome(self.welcome_ctx());
         }
         self.update_mobile_watch_active();
         self.sync_console_all();
@@ -916,8 +1044,8 @@ impl DaemonState {
             "手机模板自动跟随已{}",
             if enabled { "开启" } else { "关闭" }
         ));
-        if let Some(srv) = &self.mobile {
-            srv.broadcaster.update_welcome(self.welcome_ctx());
+        if let Some(b) = &self.broadcaster {
+            b.update_welcome(self.welcome_ctx());
         }
         self.update_mobile_watch_active();
         self.sync_console_all();
@@ -938,8 +1066,8 @@ impl DaemonState {
         config::save_presets(&self.presets)?;
         logging::info(&format!("模板动作已更新：{pid}/{sid} → {slabel}"));
         self.window_watch.set_presets(self.presets.clone());
-        if let Some(srv) = &self.mobile {
-            srv.broadcaster.update_welcome(self.welcome_ctx());
+        if let Some(b) = &self.broadcaster {
+            b.update_welcome(self.welcome_ctx());
         }
         self.push_presets_updated();
         self.sync_console_all();
@@ -958,8 +1086,8 @@ impl DaemonState {
         }
         logging::info("已重置全部模板为内置 12 套默认设置");
         self.window_watch.set_presets(self.presets.clone());
-        if let Some(srv) = &self.mobile {
-            srv.broadcaster.update_welcome(self.welcome_ctx());
+        if let Some(b) = &self.broadcaster {
+            b.update_welcome(self.welcome_ctx());
         }
         self.push_presets_updated();
         self.sync_console_all();
@@ -978,9 +1106,9 @@ impl DaemonState {
     }
 
     fn broadcast_agent_status(&self, st: &AgentStatusPayload) {
-        if let Some(srv) = &self.mobile {
-            srv.broadcaster.update_welcome(self.welcome_ctx());
-            let _ = srv.broadcaster.send(ServerMsg::AgentStatus(st.clone()));
+        if let Some(b) = &self.broadcaster {
+            b.update_welcome(self.welcome_ctx());
+            let _ = b.send(ServerMsg::AgentStatus(st.clone()));
         }
     }
 
@@ -1072,8 +1200,8 @@ impl DaemonState {
             updated_at_ms: unix_ms(),
         };
         st.normalize(unix_ms());
-        if let Some(srv) = &self.mobile {
-            let _ = srv.broadcaster.send(ServerMsg::AgentStatus(st));
+        if let Some(b) = &self.broadcaster {
+            let _ = b.send(ServerMsg::AgentStatus(st));
         }
     }
 
@@ -1105,16 +1233,15 @@ impl DaemonState {
                 }
             }
             UiEvent::CancelSession => {
-                self.on_voice_cancel();
+                self.on_voice_cancel(None);
             }
             UiEvent::MobileRefreshPin { reply } => {
                 let new_pin = config::generate_pin();
                 self.cfg.mobile_pin = new_pin.clone();
                 let res = match self.cfg.save() {
                     Ok(()) => {
-                        if let Some(srv) = &self.mobile {
-                            srv.broadcaster
-                                .set_auth(self.cfg.mobile_pin.clone(), self.cfg.mobile_tokens.clone());
+                        if let Some(b) = &self.broadcaster {
+                            b.set_auth(self.cfg.mobile_pin.clone(), self.cfg.mobile_tokens.clone());
                         }
                         logging::info("手机配对码已刷新（已授权 Token 保留）");
                         self.sync_console_all();
@@ -1131,12 +1258,12 @@ impl DaemonState {
                 self.cfg.mobile_tokens.clear();
                 let res = match self.cfg.save() {
                     Ok(()) => {
-                        if let Some(srv) = &self.mobile {
-                            srv.broadcaster.set_auth(
+                        if let Some(b) = &self.broadcaster {
+                            b.set_auth(
                                 self.cfg.mobile_pin.clone(),
                                 self.cfg.mobile_tokens.clone(),
                             );
-                            srv.broadcaster.disconnect_client();
+                            b.disconnect_client();
                         }
                         logging::info("已清空全部已授权手机 Token，并断开当前手机连接");
                         self.sync_console_all();
@@ -1191,6 +1318,7 @@ impl DaemonState {
                 let att_changed = new_cfg.att_hid_handle != self.cfg.att_hid_handle;
                 let mobile_restart = new_cfg.mobile_enabled != self.cfg.mobile_enabled
                     || new_cfg.mobile_port != self.cfg.mobile_port;
+                let bt_changed = new_cfg.bt_server_enabled != self.cfg.bt_server_enabled;
                 let auth_changed = new_cfg.mobile_pin != self.cfg.mobile_pin
                     || new_cfg.mobile_tokens != self.cfg.mobile_tokens;
                 let follow_changed = new_cfg.auto_follow_preset != self.cfg.auto_follow_preset;
@@ -1259,17 +1387,17 @@ impl DaemonState {
                         }
                     }
                 }
-                if mobile_restart {
+                if mobile_restart || bt_changed {
                     self.restart_mobile_server();
-                } else if let Some(srv) = &self.mobile {
+                } else if let Some(b) = &self.broadcaster {
                     if auth_changed {
-                        srv.broadcaster.set_auth(
+                        b.set_auth(
                             self.cfg.mobile_pin.clone(),
                             self.cfg.mobile_tokens.clone(),
                         );
                     }
                     if follow_changed || preset_changed {
-                        srv.broadcaster.update_welcome(self.welcome_ctx());
+                        b.update_welcome(self.welcome_ctx());
                     }
                     if preset_changed {
                         self.push_preset_changed(&new_active_preset, "console", "");
@@ -1425,13 +1553,17 @@ impl DaemonState {
                     && audio_fresh
                     && self.empty_restarts < MAX_EMPTY_RESTARTS;
 
+                let finished_source = self.voice_source;
                 self.current = None;
                 self.active = false;
+                self.voice_source = None;
                 self.release_at = None;
                 self.listen_started_at = None;
                 self.finish_started_at = None;
 
                 if silent_restart {
+                    // 同一段按住语音的自动续接：语音源保持不变
+                    self.voice_source = finished_source;
                     self.empty_restarts += 1;
                     self.error_hide_at = None;
                     self.current_gen = self.current_gen.wrapping_add(1);
@@ -1466,8 +1598,10 @@ impl DaemonState {
                             });
                         }
                     }
-                    self.handle_done(gen, result);
+                    self.handle_done(gen, result, still_held && had_text);
                     if still_held && had_text {
+                        // 仍按住且上一段已出字：继续聆听下一段，语音源沿用 finished_source
+                        self.voice_source = finished_source;
                         self.empty_restarts = 0;
                         self.error_hide_at = None;
                         self.current_gen = self.current_gen.wrapping_add(1);
@@ -1507,9 +1641,12 @@ impl DaemonState {
             remote::RemoteEvent::Connected => {
                 self.connected = true;
                 self.last_remote_msg.clear();
-                self.pipeline.reset();
-                self.pre_roll.clear();
-                self.overlay.set_level(0.0);
+                // 手机语音进行中时，遥控器重连（含断线重连循环）绝不重置共享 pipeline / 预录音频
+                if self.voice_source != Some(VoiceSource::Mobile) {
+                    self.pipeline.reset();
+                    self.pre_roll.clear();
+                    self.overlay.set_level(0.0);
+                }
                 logging::info("遥控器已连接：ATVV 语音服务就绪（按住语音键说话）");
                 if let Some(c) = &self.console {
                     c.update(|s| {
@@ -1530,28 +1667,37 @@ impl DaemonState {
                         s.remote_msg = msg.clone();
                     });
                 }
-                if self.active {
-                    logging::info("语音：连接断开 —— 结束本段并等待已收到的内容");
-                    self.finish_session(true);
-                    self.release_at = None;
-                    self.listen_started_at = None;
-                    self.finish_started_at = Some(Instant::now());
-                    if let Some(c) = &self.console {
-                        c.update(|s| s.phase = "polishing".into());
+                // 仅在当前语音属于实体遥控器时收尾；手机语音进行中时彻底不影响手机录音与上屏
+                if source_owns_voice(self.voice_source, VoiceSource::Remote) {
+                    if self.active {
+                        logging::info("语音：连接断开 —— 结束本段并等待已收到的内容");
+                        self.finish_session(true);
+                        self.release_at = None;
+                        self.listen_started_at = None;
+                        self.finish_started_at = Some(Instant::now());
+                        if let Some(c) = &self.console {
+                            c.update(|s| s.phase = "polishing".into());
+                        }
+                    } else {
+                        self.pipeline.reset();
                     }
-                } else {
-                    self.pipeline.reset();
+                    self.pre_roll.clear();
+                    self.empty_restarts = 0;
                 }
-                self.pending = None;
-                self.pre_roll.clear();
-                self.empty_restarts = 0;
+                // 仅清除来源为遥控器的排队段
+                if pending_belongs_to(
+                    self.pending.as_ref().map(|p| p.source),
+                    VoiceSource::Remote,
+                ) {
+                    self.pending = None;
+                }
             }
             remote::RemoteEvent::Status(bytes) => {
                 let code = bytes.first().copied().unwrap_or(0xff);
                 if code == 0x04 {
-                    self.on_voice_start();
+                    self.on_voice_start(VoiceSource::Remote);
                 } else if code == 0x00 {
-                    self.on_voice_end();
+                    self.on_voice_end(VoiceSource::Remote);
                 } else if code == 0x08 || code == 0x0a || code == 0x0b {
                     // 正常同步帧：按下后依次收到的 0x08 / CAPS(0x0a) / 0x0b，不记日志
                 } else if code != 0x00 && code != 0x04 {
@@ -1588,14 +1734,21 @@ impl DaemonState {
                 device_name,
                 client_version,
                 addr,
+                transport,
             } => {
                 self.mobile_connected = true;
                 self.mobile_client_id = Some(id);
                 self.mobile_client_name = device_name.clone();
+                self.mobile_transport = transport.clone();
                 self.mobile_locked = false;
                 self.mobile_rtt_ms = None;
+                let how = if transport == "bt_spp" {
+                    "蓝牙 SPP"
+                } else {
+                    "WiFi / USB WebSocket"
+                };
                 logging::info(&format!(
-                    "手机已连接：{device_name}（{addr}，版本 {}）",
+                    "手机已连接：{device_name}（{addr}，版本 {}，方式：{how}）",
                     if client_version.is_empty() {
                         "未知"
                     } else {
@@ -1608,21 +1761,38 @@ impl DaemonState {
             }
             server::MobileEvent::Disconnected { id, device_name } => {
                 if self.mobile_client_id == Some(id) {
+                    let was_bt = self.mobile_transport == "bt_spp";
                     self.mobile_connected = false;
                     self.mobile_client_id = None;
                     self.mobile_client_name.clear();
+                    self.mobile_transport.clear();
                     self.mobile_locked = false;
                     self.mobile_rtt_ms = None;
-                    logging::info(&format!("手机已断开：{device_name}"));
-                    if self.active {
-                        logging::info("手机断开 —— 结束当前语音并收尾已收到的内容");
-                        self.finish_session(true);
-                        self.release_at = None;
-                        self.listen_started_at = None;
-                        self.finish_started_at = Some(Instant::now());
-                        if let Some(c) = &self.console {
-                            c.update(|s| s.phase = "polishing".into());
+                    logging::info(&format!(
+                        "手机已断开：{device_name}（{}）",
+                        if was_bt { "蓝牙 SPP" } else { "WiFi / USB" }
+                    ));
+                    // 仅在当前语音属于手机端时收尾；实体遥控器语音绝不受影响
+                    if source_owns_voice(self.voice_source, VoiceSource::Mobile) {
+                        if self.active {
+                            logging::info("手机断开 —— 结束当前语音并收尾已收到的内容");
+                            self.finish_session(true);
+                            self.release_at = None;
+                            self.listen_started_at = None;
+                            self.finish_started_at = Some(Instant::now());
+                            if let Some(c) = &self.console {
+                                c.update(|s| s.phase = "polishing".into());
+                            }
+                        } else if self.current.is_none() {
+                            self.pipeline.reset();
                         }
+                    }
+                    // 仅清除来源为手机端的排队段
+                    if pending_belongs_to(
+                        self.pending.as_ref().map(|p| p.source),
+                        VoiceSource::Mobile,
+                    ) {
+                        self.pending = None;
                     }
                     self.update_mobile_watch_active();
                     self.sync_console_all();
@@ -1646,19 +1816,19 @@ impl DaemonState {
                                 "手机 VoiceStart 参数异常（{sample_rate} Hz / {channels} ch），按 16 kHz 单声道处理"
                             ));
                         }
-                        if self.current.is_none() && self.pending.is_none() {
+                        if self.current.is_none() && self.pending.is_none() && self.voice_source.is_none() {
                             self.pipeline.reset();
                             self.pre_roll.clear();
                         }
-                        self.on_voice_start();
+                        self.on_voice_start(VoiceSource::Mobile);
                         self.sync_mobile_state(true);
                     }
                     ClientMsg::VoiceEnd => {
-                        self.on_voice_end();
+                        self.on_voice_end(VoiceSource::Mobile);
                         self.sync_mobile_state(true);
                     }
                     ClientMsg::VoiceCancel => {
-                        self.on_voice_cancel();
+                        self.on_voice_cancel(Some(VoiceSource::Mobile));
                         self.sync_mobile_state(true);
                     }
                     ClientMsg::ActionTrigger {
@@ -1745,8 +1915,8 @@ impl DaemonState {
                     "手机模板自动跟随：{preset_id}（窗口「{window_title}」）"
                 ));
                 self.push_preset_changed(&preset_id, "auto_follow", &window_title);
-                if let Some(srv) = &self.mobile {
-                    srv.broadcaster.update_welcome(self.welcome_ctx());
+                if let Some(b) = &self.broadcaster {
+                    b.update_welcome(self.welcome_ctx());
                 }
                 self.sync_console_all();
                 self.sync_mobile_state(true);
@@ -1820,6 +1990,7 @@ impl DaemonState {
                         if let Some(old) = self.current.take() {
                             old.cancel();
                         }
+                        self.voice_source = None;
                         self.pipeline.reset();
                         self.current_gen = self.current_gen.wrapping_add(1);
                         self.release_at = None;
@@ -1892,6 +2063,7 @@ impl DaemonState {
             // ---- 上一段已经收尾（或已超时取消）后，启动排队中的下一段 ----
             if self.current.is_none() {
                 if let Some(mut p) = self.pending.take() {
+                    let source = p.source;
                     if p.release_at.is_some() && !p.flushed {
                         if let Some(chunk) = self.pipeline.flush_tail() {
                             while p.audio.len() >= MAX_PENDING_AUDIO_CHUNKS {
@@ -1907,6 +2079,7 @@ impl DaemonState {
                     self.error_hide_at = None;
                     self.release_at = None;
                     self.empty_restarts = 0;
+                    self.voice_source = Some(source);
                     self.current_gen = self.current_gen.wrapping_add(1);
                     let gen = self.current_gen;
                     self.last_partial_sent.clear();
@@ -2071,9 +2244,13 @@ impl DaemonState {
         if self.cfg.overlay {
             self.overlay.hide();
         }
+        if let Some(bt) = self.bt.take() {
+            bt.stop();
+        }
         if let Some(ms) = self.mobile.take() {
             ms.stop();
         }
+        self.broadcaster = None;
         self.window_watch.stop();
         self.harness_watch.stop();
         self.overlay.shutdown();
@@ -2244,8 +2421,12 @@ fn run_daemon(silent: bool) {
         pending: None,
         held_scroll: None,
         running: true,
+        voice_source: None,
         mobile: None,
+        broadcaster: None,
+        bt: None,
         mobile_connected: false,
+        mobile_transport: String::new(),
         mobile_client_id: None,
         mobile_client_name: String::new(),
         mobile_locked: false,
@@ -2281,5 +2462,99 @@ fn acquire_single_instance() -> Option<Option<windows::Win32::Foundation::HANDLE
             }
             Err(_) => Some(Some(windows::Win32::Foundation::HANDLE::default())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foreign_start_is_ignored_while_other_source_active_or_pending() {
+        // 手机语音进行中：遥控器按下被忽略
+        assert!(is_foreign_voice_start(
+            Some(VoiceSource::Mobile),
+            None,
+            VoiceSource::Remote
+        ));
+        // 遥控器排队段存在：手机按下被忽略
+        assert!(is_foreign_voice_start(
+            None,
+            Some(VoiceSource::Remote),
+            VoiceSource::Mobile
+        ));
+        // 同源重按 / 空闲时允许
+        assert!(!is_foreign_voice_start(
+            Some(VoiceSource::Mobile),
+            Some(VoiceSource::Mobile),
+            VoiceSource::Mobile
+        ));
+        assert!(!is_foreign_voice_start(None, None, VoiceSource::Remote));
+    }
+
+    #[test]
+    fn foreign_release_never_ends_other_source_session() {
+        // 遥控器松手事件不会提前结束手机活跃会话
+        assert!(is_foreign_voice_end(
+            true,
+            Some(VoiceSource::Mobile),
+            VoiceSource::Remote
+        ));
+        // 手机松手事件不会提前结束遥控器活跃会话
+        assert!(is_foreign_voice_end(
+            true,
+            Some(VoiceSource::Remote),
+            VoiceSource::Mobile
+        ));
+        // 同源松手正常处理
+        assert!(!is_foreign_voice_end(
+            true,
+            Some(VoiceSource::Mobile),
+            VoiceSource::Mobile
+        ));
+        // 无活跃会话时松手走 pending / 忽略逻辑，不算异源活跃结束
+        assert!(!is_foreign_voice_end(
+            false,
+            Some(VoiceSource::Remote),
+            VoiceSource::Mobile
+        ));
+    }
+
+    #[test]
+    fn audio_sources_are_strictly_isolated() {
+        // 手机活跃：忽略遥控器音频
+        assert!(remote_audio_ignored(Some(VoiceSource::Mobile), None));
+        // 手机排队段（会话已结束、voice_source 已清空）：仍忽略遥控器音频
+        assert!(remote_audio_ignored(None, Some(VoiceSource::Mobile)));
+        // 手机活跃：手机 PCM 正常接收
+        assert!(!mobile_pcm_ignored(Some(VoiceSource::Mobile), None));
+
+        // 遥控器活跃：忽略手机 PCM
+        assert!(mobile_pcm_ignored(Some(VoiceSource::Remote), None));
+        // 遥控器排队段：仍忽略手机 PCM
+        assert!(mobile_pcm_ignored(None, Some(VoiceSource::Remote)));
+        // 遥控器活跃：遥控器音频正常接收
+        assert!(!remote_audio_ignored(Some(VoiceSource::Remote), None));
+
+        // 空闲：两端都不因“异源活跃”被丢弃（仅用于 pre-roll 缓冲）
+        assert!(!remote_audio_ignored(None, None));
+        assert!(!mobile_pcm_ignored(None, None));
+    }
+
+    #[test]
+    fn disconnect_finalizes_and_clears_only_same_source() {
+        // 手机正在语音时，遥控器断线绝不影响手机会话与手机 pending
+        let voice_source = Some(VoiceSource::Mobile);
+        let pending_source = Some(VoiceSource::Mobile);
+        assert!(!source_owns_voice(voice_source, VoiceSource::Remote));
+        assert!(!pending_belongs_to(pending_source, VoiceSource::Remote));
+        // 手机断线才收尾手机语音并清手机 pending
+        assert!(source_owns_voice(voice_source, VoiceSource::Mobile));
+        assert!(pending_belongs_to(pending_source, VoiceSource::Mobile));
+
+        // 遥控器正在语音时，手机断线绝不影响遥控器会话
+        let voice_source = Some(VoiceSource::Remote);
+        assert!(!source_owns_voice(voice_source, VoiceSource::Mobile));
+        assert!(source_owns_voice(voice_source, VoiceSource::Remote));
     }
 }

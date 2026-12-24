@@ -145,7 +145,7 @@ class ConnectionService : Service() {
                 if (!networkLost) return
                 networkLost = false
                 val args = ConnectionPrefs.load(this@ConnectionService) ?: return
-                if (args.mode == "bt") return
+                if (args.mode != ConnectionPrefs.MODE_WIFI_USB) return
                 // 网络恢复：立即通知 RustCore 触发即时重连（优先复用持久 Token）
                 try {
                     RustCore.nativeConnect(

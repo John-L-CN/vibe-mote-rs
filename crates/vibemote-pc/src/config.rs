@@ -123,6 +123,9 @@ pub struct Config {
     /// 已配对设备持久 Token 列表（上限 16 个）
     #[serde(default)]
     pub mobile_tokens: Vec<String>,
+    /// 启用蓝牙 SPP 服务端（与 WiFi / USB 共用鉴权、Token 与 Welcome 快照）
+    #[serde(default = "default_true")]
+    pub bt_server_enabled: bool,
     /// 前景窗口自动跟随推荐模板
     #[serde(default = "default_true")]
     pub auto_follow_preset: bool,
@@ -159,6 +162,7 @@ impl Default for Config {
             mobile_port: default_mobile_port(),
             mobile_pin: String::new(),
             mobile_tokens: Vec::new(),
+            bt_server_enabled: true,
             auto_follow_preset: true,
             active_preset: default_active_preset(),
             agent_status_file: String::new(),
@@ -329,6 +333,7 @@ impl Config {
         }
         // ---- 手机遥控服务端配置（全部可选，旧 config.json 向后兼容）----
         cfg.mobile_enabled = b("mobile_enabled", cfg.mobile_enabled);
+        cfg.bt_server_enabled = b("bt_server_enabled", cfg.bt_server_enabled);
         cfg.auto_follow_preset = b("auto_follow_preset", cfg.auto_follow_preset);
         if let Some(p) = v.get("mobile_port").and_then(|x| x.as_u64()) {
             if (1024..=65535).contains(&p) {
@@ -503,6 +508,7 @@ mod tests {
         }"#;
         let c: Config = serde_json::from_str(old).unwrap();
         assert!(c.mobile_enabled);
+        assert!(c.bt_server_enabled);
         assert_eq!(c.mobile_port, 18788);
         assert_eq!(c.mobile_pin, "");
         assert!(c.mobile_tokens.is_empty());

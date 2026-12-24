@@ -32,7 +32,7 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 /// 端口被占用时的顺延尝试次数。
 const MAX_PORT_TRIES: u16 = 16;
 /// 手机音频有界队列容量（帧）；满时丢弃队首最旧帧。
-const AUDIO_QUEUE_CAP: usize = 32;
+pub(crate) const AUDIO_QUEUE_CAP: usize = 32;
 
 /// 手机服务端 -> 主线程 `DaemonState` 的事件。
 #[derive(Debug, Clone)]
@@ -42,6 +42,8 @@ pub enum MobileEvent {
         device_name: String,
         client_version: String,
         addr: String,
+        /// `"ws"`（WiFi / USB WebSocket）或 `"bt_spp"`（蓝牙串口）。
+        transport: String,
     },
     Rejected {
         addr: String,
@@ -123,38 +125,92 @@ pub fn local_ipv4_addrs() -> Vec<String> {
     out
 }
 
-struct AuthState {
-    pin: String,
-    tokens: Vec<String>,
+pub(crate) struct AuthState {
+    pub(crate) pin: String,
+    pub(crate) tokens: Vec<String>,
 }
 
-struct ClientConn {
-    id: u64,
-    device_name: String,
-    tx: tokio::sync::mpsc::UnboundedSender<ServerMsg>,
+pub(crate) struct ClientConn {
+    pub(crate) id: u64,
+    pub(crate) device_name: String,
+    pub(crate) tx: tokio::sync::mpsc::UnboundedSender<ServerMsg>,
 }
 
-struct Shared {
-    auth: Mutex<AuthState>,
-    welcome: Mutex<WelcomeContext>,
-    client: Mutex<Option<ClientConn>>,
-    next_id: AtomicU64,
-    on_event: Arc<dyn Fn(MobileEvent) + Send + Sync>,
+/// WebSocket 与蓝牙 SPP 共用的一套鉴权 / 单活跃客户端 / Welcome / 事件回调状态。
+pub(crate) struct Shared {
+    pub(crate) auth: Mutex<AuthState>,
+    pub(crate) welcome: Mutex<WelcomeContext>,
+    pub(crate) client: Mutex<Option<ClientConn>>,
+    pub(crate) next_id: AtomicU64,
+    pub(crate) on_event: Arc<dyn Fn(MobileEvent) + Send + Sync>,
 }
 
 impl Shared {
-    fn emit(&self, ev: MobileEvent) {
+    pub(crate) fn new(
+        pin: String,
+        tokens: Vec<String>,
+        context: WelcomeContext,
+        on_event: Arc<dyn Fn(MobileEvent) + Send + Sync>,
+    ) -> Arc<Shared> {
+        Arc::new(Shared {
+            auth: Mutex::new(AuthState {
+                pin: pin.trim().to_string(),
+                tokens: tokens
+                    .into_iter()
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                    .take(16)
+                    .collect(),
+            }),
+            welcome: Mutex::new(context),
+            client: Mutex::new(None),
+            next_id: AtomicU64::new(1),
+            on_event,
+        })
+    }
+
+    pub(crate) fn emit(&self, ev: MobileEvent) {
         (self.on_event)(ev);
     }
 
-    fn welcome_snapshot(&self) -> WelcomeContext {
+    pub(crate) fn welcome_snapshot(&self) -> WelcomeContext {
         self.welcome
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
     }
 
-    fn broadcast(&self, msg: &ServerMsg) -> bool {
+    /// 按当前 Welcome 快照组装 `Welcome` 消息（WS / 蓝牙 SPP 共用）。
+    pub(crate) fn welcome_message(&self, token: String) -> ServerMsg {
+        let ctx = self.welcome_snapshot();
+        ServerMsg::Welcome {
+            server_version: ctx.server_version,
+            host_name: ctx.host_name,
+            token,
+            active_preset: ctx.active_preset,
+            auto_follow: ctx.auto_follow,
+            presets: ctx.presets,
+            fixed_actions: ctx.fixed_actions,
+            agent_status: ctx.agent_status,
+        }
+    }
+
+    /// 注册为当前唯一活跃手机客户端（平滑替换旧连接：旧连接的发送端被释放后退出）。
+    pub(crate) fn register_client(
+        &self,
+        id: u64,
+        device_name: String,
+        tx: tokio::sync::mpsc::UnboundedSender<ServerMsg>,
+    ) {
+        let mut slot = self.client.lock().unwrap_or_else(|p| p.into_inner());
+        *slot = Some(ClientConn {
+            id,
+            device_name,
+            tx,
+        });
+    }
+
+    pub(crate) fn broadcast(&self, msg: &ServerMsg) -> bool {
         let tx = self
             .client
             .lock()
@@ -167,7 +223,22 @@ impl Shared {
         }
     }
 
-    fn clear_client_if(&self, id: u64) {
+    /// 仅当 `id` 仍是当前活跃客户端时向其发送一条消息；已被新连接抢占或已断开时返回 `false`。
+    pub(crate) fn send_if_current(&self, id: u64, msg: ServerMsg) -> bool {
+        let tx = self
+            .client
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .filter(|c| c.id == id)
+            .map(|c| c.tx.clone());
+        match tx {
+            Some(tx) => tx.send(msg).is_ok(),
+            None => false,
+        }
+    }
+
+    pub(crate) fn clear_client_if(&self, id: u64) {
         let mut g = self.client.lock().unwrap_or_else(|p| p.into_inner());
         if g.as_ref().map(|c| c.id == id).unwrap_or(false) {
             *g = None;
@@ -175,7 +246,7 @@ impl Shared {
     }
 }
 
-enum AuthOutcome {
+pub(crate) enum AuthOutcome {
     Ok {
         token: String,
         issued: Option<String>,
@@ -184,7 +255,7 @@ enum AuthOutcome {
 }
 
 impl Shared {
-    fn authenticate(&self, token: &str, pin: &str) -> AuthOutcome {
+    pub(crate) fn authenticate(&self, token: &str, pin: &str) -> AuthOutcome {
         let token = token.trim();
         let pin = pin.trim();
         let mut auth = self.auth.lock().unwrap_or_else(|p| p.into_inner());
@@ -217,6 +288,10 @@ pub struct MobileBroadcaster {
 }
 
 impl MobileBroadcaster {
+    pub(crate) fn from_shared(shared: Arc<Shared>) -> Self {
+        MobileBroadcaster { shared }
+    }
+
     /// 向当前已鉴权手机推送一条服务端消息。
     pub fn send(&self, msg: ServerMsg) -> bool {
         self.shared.broadcast(&msg)
@@ -309,6 +384,12 @@ impl MobileServer {
         context: WelcomeContext,
         on_event: Arc<dyn Fn(MobileEvent) + Send + Sync>,
     ) -> Option<MobileServer> {
+        let shared = Shared::new(pin, tokens, context, on_event);
+        Self::start_with_shared(shared, base_port)
+    }
+
+    /// 使用外部共享状态启动 WebSocket 服务（蓝牙 SPP 服务端共用同一份 `Shared`）。
+    pub fn start_with_shared(shared: Arc<Shared>, base_port: u16) -> Option<MobileServer> {
         let rt = shared_runtime();
         let start_port = if base_port == 0 { 18788 } else { base_port };
         let bound: Option<(TcpListener, u16)> = rt.block_on(async {
@@ -333,21 +414,6 @@ impl MobileServer {
             }
         };
 
-        let shared = Arc::new(Shared {
-            auth: Mutex::new(AuthState {
-                pin: pin.trim().to_string(),
-                tokens: tokens
-                    .into_iter()
-                    .map(|t| t.trim().to_string())
-                    .filter(|t| !t.is_empty())
-                    .take(16)
-                    .collect(),
-            }),
-            welcome: Mutex::new(context),
-            client: Mutex::new(None),
-            next_id: AtomicU64::new(1),
-            on_event,
-        });
         let stop = Arc::new(Notify::new());
         let stop_rx = Arc::clone(&stop);
         let sh = Arc::clone(&shared);
@@ -443,21 +509,21 @@ fn spawn_discovery(
         .ok()
 }
 
-/// 有界音频队列：满时优先丢弃队首最旧的 PCM 帧。
-struct AudioQueue {
+/// 有界音频队列：满时优先丢弃队首最旧的 PCM 帧（WS 与蓝牙 SPP 共用）。
+pub(crate) struct AudioQueue {
     inner: Mutex<VecDeque<Vec<u8>>>,
     notify: Notify,
 }
 
 impl AudioQueue {
-    fn new(cap: usize) -> Self {
+    pub(crate) fn new(cap: usize) -> Self {
         Self {
             inner: Mutex::new(VecDeque::with_capacity(cap)),
             notify: Notify::new(),
         }
     }
 
-    fn push_drop_oldest(&self, pcm: Vec<u8>, cap: usize) {
+    pub(crate) fn push_drop_oldest(&self, pcm: Vec<u8>, cap: usize) {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         while g.len() >= cap.max(1) {
             g.pop_front();
@@ -467,7 +533,7 @@ impl AudioQueue {
         self.notify.notify_one();
     }
 
-    async fn pop(&self) -> Vec<u8> {
+    pub(crate) async fn pop(&self) -> Vec<u8> {
         loop {
             if let Some(v) = self
                 .inner
@@ -573,26 +639,10 @@ async fn handle_connection(stream: TcpStream, addr: SocketAddr, shared: Arc<Shar
 
     // ---- 注册为当前客户端：平滑替换旧连接 ----
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<ServerMsg>();
-    {
-        let mut slot = shared.client.lock().unwrap_or_else(|p| p.into_inner());
-        *slot = Some(ClientConn {
-            id,
-            device_name: device_name.clone(),
-            tx: out_tx,
-        });
-    }
+    shared.register_client(id, device_name.clone(), out_tx);
 
-    let ctx = shared.welcome_snapshot();
-    let welcome = ServerMsg::Welcome {
-        server_version: ctx.server_version,
-        host_name: ctx.host_name,
-        token,
-        active_preset: ctx.active_preset,
-        auto_follow: ctx.auto_follow,
-        presets: ctx.presets,
-        fixed_actions: ctx.fixed_actions,
-        agent_status: ctx.agent_status,
-    };
+    // 客户端已被新连接替换 / 主动断开时关闭发送端，由对端事件循环感知
+    let welcome = shared.welcome_message(token);
     if !send_server_msg(&mut sink, &welcome).await {
         shared.clear_client_if(id);
         return;
@@ -602,6 +652,7 @@ async fn handle_connection(stream: TcpStream, addr: SocketAddr, shared: Arc<Shar
         device_name: device_name.clone(),
         client_version,
         addr: addr_s,
+        transport: "ws".into(),
     });
 
     // ---- 有界音频队列 + 独立转发任务（弱网积压丢弃旧帧）----
@@ -685,6 +736,23 @@ mod tests {
     use serde_json::json;
     use tokio::net::TcpStream as TokioTcpStream;
     use vibemote_core::presets::builtin_presets;
+
+    async fn connect_ws(
+        url: &str,
+    ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TokioTcpStream>> {
+        let mut last_err = String::new();
+        for attempt in 0..10 {
+            match tokio_tungstenite::connect_async(url).await {
+                Ok((ws, _)) => return ws,
+                Err(e) => {
+                    // Windows 快速连续连接同一回环端口偶发 WSAEADDRINUSE(10048)，短暂退避重试
+                    last_err = e.to_string();
+                    tokio::time::sleep(Duration::from_millis(50 * (attempt + 1))).await;
+                }
+            }
+        }
+        panic!("connect_async 重试 10 次仍失败：{last_err}");
+    }
 
     fn next_json(
         rx: &mut futures_util::stream::SplitStream<
@@ -785,7 +853,7 @@ mod tests {
         rt.block_on(async {
             // 1) 错误 PIN 被拒
             {
-                let (ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+                let ws = connect_ws(&url).await;
                 let (mut sink, mut stream) = ws.split();
                 sink.send(Message::Text(
                     json!({"type":"hello","device_name":"BadPhone","client_version":"0.3.0","token":"","pin":"000000"})
@@ -817,7 +885,7 @@ mod tests {
             // 2) 正确 PIN -> Welcome + 新 Token
             let mut token = String::new();
             {
-                let (ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+                let ws = connect_ws(&url).await;
                 let (mut sink, mut stream) = ws.split();
                 sink.send(Message::Text(
                     json!({"type":"hello","device_name":"Pixel 7","client_version":"0.3.0","token":"","pin":"246810"})
@@ -863,7 +931,7 @@ mod tests {
             while ev_rx.try_recv().is_ok() {}
 
             // 3) 携带 Token 免 PIN 重连
-            let (ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+            let ws = connect_ws(&url).await;
             let (mut sink, mut stream) = ws.split();
             sink.send(Message::Text(
                 json!({"type":"hello","device_name":"Pixel 7","client_version":"0.3.0","token":token,"pin":""})
@@ -990,7 +1058,7 @@ mod tests {
             assert_eq!(states[2]["partial"], "实时字幕");
 
             // 6) 新合法连接平滑替换旧连接
-            let (ws_new, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+            let ws_new = connect_ws(&url).await;
             let (mut sink_new, mut stream_new) = ws_new.split();
             sink_new
                 .send(Message::Text(
@@ -1024,5 +1092,30 @@ mod tests {
         });
 
         drop(server);
+    }
+
+    #[test]
+    fn send_if_current_closes_replaced_client_channel() {
+        let shared = Shared::new(
+            "123456".into(),
+            vec![],
+            WelcomeContext::new("cursor", true, builtin_presets()),
+            Arc::new(|_| {}),
+        );
+        let (tx1, mut rx1) = tokio::sync::mpsc::unbounded_channel::<ServerMsg>();
+        shared.register_client(1, "PhoneA".into(), tx1);
+        assert!(shared.send_if_current(1, ServerMsg::Pong { ts: 42 }));
+        assert_eq!(rx1.try_recv().ok(), Some(ServerMsg::Pong { ts: 42 }));
+
+        // 新连接抢占后，旧通道发送端被彻底释放且 send_if_current 返回 false
+        let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel::<ServerMsg>();
+        shared.register_client(2, "PhoneB".into(), tx2);
+        assert!(!shared.send_if_current(1, ServerMsg::Pong { ts: 99 }));
+        assert!(matches!(
+            rx1.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
+        assert!(shared.send_if_current(2, ServerMsg::Pong { ts: 100 }));
+        assert_eq!(rx2.try_recv().ok(), Some(ServerMsg::Pong { ts: 100 }));
     }
 }
